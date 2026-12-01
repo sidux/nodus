@@ -36,6 +36,11 @@ final class ResolvedAcyclic {
         'Acyclic.hierarchy needs a hierarchy on $targetClass.',
       );
     }
+    if (spec.throughHierarchy && spec.hierarchyMessage == null) {
+      throw InvalidGenerationSourceError(
+        'Acyclic.throughHierarchy needs Acyclic.hierarchy: ${link.className}.',
+      );
+    }
     return ResolvedAcyclic._(link, target, from, to);
   }
 
@@ -126,8 +131,11 @@ String emitAcyclicDart(EntityGraphSpec graph, String entityGraphName) {
 }
 
 /// Trigger enforcing every [Acyclic] rule on each write that activates or
-/// moves a link. It reads past row-level security, since a cycle may run
-/// through links the writer cannot see, and only ever refuses.
+/// moves a link. With `throughHierarchy`, a cycle may mix links with rows
+/// sitting under one another, so both are followed, and a second trigger
+/// refuses moving a row under one it already leads to. They read
+/// past row-level security, since a cycle may run through rows the writer
+/// cannot see, and only ever refuse.
 String emitAcyclicSql(EntityGraphSpec graph) {
   final buffer = StringBuffer();
   for (final entity in graph.entities) {
@@ -158,7 +166,26 @@ exists (
     raise exception ${_quote(rule.spec.hierarchyMessage!)} using errcode = '23514';
   end if;
 ''';
+    final cycle = _quote(rule.spec.cycleMessage);
     final trigger = '${rule.link.tableName}_acyclic';
+    final reachesFrom = !rule.spec.throughHierarchy
+        ? '''
+exists (
+    with recursive reach(id) as (
+      select link.$to from ${rule.table} link
+      where link.$from = new.$to and link.$active and link.id <> new.id$live
+      union
+      select link.$to from ${rule.table} link join reach on link.$from = reach.id
+      where link.$active and link.id <> new.id$live
+    )
+    select 1 from reach where reach.id = new.$from
+  )'''
+        : _reachesThroughHierarchy(
+            rule,
+            start: 'new.$to',
+            sought: 'new.$from',
+            skipLink: ' and link.id <> new.id',
+          );
     buffer.writeln('''
 create or replace function ${rule.function}()
 returns trigger
@@ -170,17 +197,8 @@ begin
   if not new.$active${rule.link.hasSoftDeletableCapability ? ' or new.deleted_at is not null' : ''} then
     return new;
   end if;
-$hierarchy  if exists (
-    with recursive reach(id) as (
-      select link.$to from ${rule.table} link
-      where link.$from = new.$to and link.$active and link.id <> new.id$live
-      union
-      select link.$to from ${rule.table} link join reach on link.$from = reach.id
-      where link.$active and link.id <> new.id$live
-    )
-    select 1 from reach where reach.id = new.$from
-  ) then
-    raise exception ${_quote(rule.spec.cycleMessage)} using errcode = '23514';
+$hierarchy  if $reachesFrom then
+    raise exception $cycle using errcode = '23514';
   end if;
   return new;
 end;
@@ -190,8 +208,77 @@ revoke all on function ${rule.function}() from public, anon, authenticated, serv
 drop trigger if exists $trigger on ${rule.table};
 create trigger $trigger before insert or update of $active, $from, $to on ${rule.table} for each row execute function ${rule.function}();
 ''');
+    if (parent == null || !rule.spec.throughHierarchy) continue;
+    // Moving a row under another closes a cycle when the row already leads
+    // to its new parent through links and the rows under it.
+    final parentColumn = parent.columnName;
+    final move = '${rule.function}_move';
+    final moveTrigger = '${rule.link.tableName}_acyclic_move';
+    final reachesParent = _reachesThroughHierarchy(
+      rule,
+      start: 'new.id',
+      sought: 'new.$parentColumn',
+    );
+    buffer.writeln('''
+create or replace function $move()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+begin
+  if new.$parentColumn is null or new.$parentColumn is not distinct from old.$parentColumn then
+    return new;
+  end if;
+  if $reachesParent then
+    raise exception $cycle using errcode = '23514';
+  end if;
+  return new;
+end;
+\$\$;
+
+revoke all on function $move() from public, anon, authenticated, service_role;
+drop trigger if exists $moveTrigger on $targetTable;
+create trigger $moveTrigger before update of $parentColumn on $targetTable for each row execute function $move();
+''');
   }
   return buffer.toString();
+}
+
+/// Whether following active links and the rows sitting under one another
+/// from [start] reaches [sought]; [skipLink] leaves out the link a trigger
+/// is writing.
+String _reachesThroughHierarchy(
+  ResolvedAcyclic rule, {
+  required String start,
+  required String sought,
+  String skipLink = '',
+}) {
+  final from = rule.from.columnName;
+  final to = rule.to.columnName;
+  final active = rule.active.columnName;
+  final parent = rule.parent!.columnName;
+  final liveLink = rule.link.hasSoftDeletableCapability
+      ? ' and link.deleted_at is null'
+      : '';
+  final liveRow = rule.target.hasSoftDeletableCapability
+      ? ' and row.deleted_at is null'
+      : '';
+  return '''
+exists (
+    with recursive reach(id) as (
+      select $start
+      union
+      select step.id from reach cross join lateral (
+        select link.$to as id from ${rule.table} link
+        where link.$from = reach.id and link.$active$skipLink$liveLink
+        union all
+        select row.id from public.${rule.target.tableName} row
+        where row.$parent = reach.id$liveRow
+      ) step
+    )
+    select 1 from reach where reach.id = $sought
+  )''';
 }
 
 String _quote(String value) => "'${value.replaceAll("'", "''")}'";

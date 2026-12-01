@@ -10267,6 +10267,7 @@ import 'package:nodus/goal.dart';
   to: #stepId,
   cycle: 'That goal already leads to this one.',
   hierarchy: 'Those goals are already joined.',
+  throughHierarchy: true,
 )
 @Entity(
   cardinality: Cardinality.bounded,
@@ -10302,6 +10303,11 @@ abstract class GoalStep implements OwnedBy<GoalStep, Account>, Activatable {
           allOf([
             contains('create trigger goal_steps_acyclic'),
             contains("raise exception 'Those goals are already joined.'"),
+            contains('where row.parent_goal_id = reach.id'),
+            contains(
+              'create trigger goal_steps_acyclic_move before update of '
+              'parent_goal_id on public.goals',
+            ),
           ]),
         ),
       },

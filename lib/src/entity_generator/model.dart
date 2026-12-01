@@ -1618,12 +1618,14 @@ final class AcyclicSpec {
     required this.toFieldName,
     required this.cycleMessage,
     this.hierarchyMessage,
+    this.throughHierarchy = false,
   });
 
   final String fromFieldName;
   final String toFieldName;
   final String cycleMessage;
   final String? hierarchyMessage;
+  final bool throughHierarchy;
 }
 
 /// A declared check-in log; see `CheckIns`.

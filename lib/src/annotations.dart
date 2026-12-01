@@ -1747,7 +1747,9 @@ final class UndoneAs {
 /// each from one row to another of the same entity, never form a cycle: no
 /// row reaches itself by following links from [from] to [to]. With
 /// [hierarchy], a link also never joins a row to one of its ancestors or
-/// descendants in that entity's hierarchy.
+/// descendants in that entity's hierarchy, and with [throughHierarchy] a row
+/// also leads to the rows sitting under it, so no cycle mixes links with the
+/// hierarchy either, whether a link or a move under another row closes it.
 ///
 /// Every schema-capable target enforces it on every write, and the
 /// application checks it first through the generated `require<Entity>`.
@@ -1760,6 +1762,7 @@ final class Acyclic {
     required this.to,
     required this.cycle,
     this.hierarchy,
+    this.throughHierarchy = false,
   });
 
   final Symbol from;
@@ -1771,6 +1774,10 @@ final class Acyclic {
   /// The message refusing a link along the hierarchy; enforces that rule
   /// when set.
   final String? hierarchy;
+
+  /// Whether a row leads to the rows sitting under it as it does through a
+  /// link, so a cycle may run through both. Needs [hierarchy].
+  final bool throughHierarchy;
 }
 
 /// Declares that each row of the entity it annotates answers the question
