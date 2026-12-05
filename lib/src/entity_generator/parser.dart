@@ -3246,6 +3246,7 @@ Future<EntityGraphSpec> parseInferredEntityGraph(
   required String className,
   required int schemaVersion,
   required String defaultTarget,
+  String? pushGuard,
 }) async {
   final entities = await _discoverGraphEntities(buildStep);
   if (entities.isEmpty) {
@@ -3270,6 +3271,7 @@ Future<EntityGraphSpec> parseInferredEntityGraph(
     enumImport: 'package:$packageName/nodus.g.dart',
     valueName: lowerCamelCase(defaultTarget),
     wireName: defaultTarget,
+    pushGuard: pushGuard,
   );
   return _resolveEntityGraph(
     className: className,

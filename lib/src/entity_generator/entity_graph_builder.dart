@@ -39,6 +39,7 @@ final class InferredEntityGraphBuilder implements Builder {
       className: lock.graphName,
       schemaVersion: lock.schemaVersion,
       defaultTarget: lock.defaultTarget!,
+      pushGuard: lock.pushGuards[lock.defaultTarget],
     );
     final fingerprint = entityGraphSchemaFingerprint(graph);
     final routeExports = await _generatedRouteExports(buildStep);

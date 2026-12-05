@@ -14,6 +14,7 @@ final class NodusLock {
     this.schemaFingerprint,
     this.localSchemaFingerprint,
     this.sourceBoundaries = const [],
+    this.pushGuards = const {},
   });
 
   static const formatVersion = 1;
@@ -28,6 +29,12 @@ final class NodusLock {
   /// Fingerprint of the declarations [schemaVersion] describes locally.
   final String? localSchemaFingerprint;
   final List<NodusSourceBoundary> sourceBoundaries;
+
+  /// A schema-qualified SQL predicate per target, such as
+  /// `public.account_may_push`, that every generated push function of that
+  /// target calls with the entity type name before it applies anything. A
+  /// false answer pauses the caller's outbound work instead of rejecting it.
+  final Map<String, String> pushGuards;
 
   factory NodusLock.decode(String source) {
     final decoded = jsonDecode(source);
@@ -81,6 +88,7 @@ final class NodusLock {
       'localSchemaFingerprint',
     );
     final sourceBoundaries = _decodeSourceBoundaries(json['sourceBoundaries']);
+    final pushGuards = _decodePushGuards(json['pushGuards'], targets);
     return NodusLock(
       packageName: packageName,
       graphName: graphName,
@@ -90,6 +98,7 @@ final class NodusLock {
       schemaFingerprint: schemaFingerprint,
       localSchemaFingerprint: localSchemaFingerprint,
       sourceBoundaries: sourceBoundaries,
+      pushGuards: pushGuards,
     );
   }
 
@@ -107,6 +116,7 @@ final class NodusLock {
     localSchemaFingerprint:
         localSchemaFingerprint ?? this.localSchemaFingerprint,
     sourceBoundaries: sourceBoundaries,
+    pushGuards: pushGuards,
   );
 
   String encode() {
@@ -121,6 +131,7 @@ final class NodusLock {
         'localSchemaFingerprint': localSchemaFingerprint,
       'targets': targets,
       'defaultTarget': defaultTarget,
+      if (pushGuards.isNotEmpty) 'pushGuards': pushGuards,
       if (sourceBoundaries.isNotEmpty)
         'sourceBoundaries': [
           for (final boundary in sourceBoundaries) boundary.toJson(),
@@ -152,6 +163,31 @@ final class NodusSourceBoundary {
     if (forbiddenPackages.isNotEmpty) 'forbiddenPackages': forbiddenPackages,
   };
 }
+
+Map<String, String> _decodePushGuards(Object? source, List<String> targets) {
+  if (source == null) return const {};
+  if (source is! Map) {
+    throw const FormatException('nodus.lock pushGuards must be an object.');
+  }
+  final result = <String, String>{};
+  for (final MapEntry(:key, :value) in source.entries) {
+    if (key is! String || !targets.contains(key)) {
+      throw FormatException(
+        'nodus.lock pushGuards names unknown target `$key`.',
+      );
+    }
+    if (value is! String || !_qualifiedSqlFunction.hasMatch(value)) {
+      throw FormatException(
+        'nodus.lock push guard of `$key` must be a schema-qualified SQL '
+        'function name such as `public.account_may_push`.',
+      );
+    }
+    result[key] = value;
+  }
+  return Map.unmodifiable(result);
+}
+
+final _qualifiedSqlFunction = RegExp(r'^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$');
 
 List<NodusSourceBoundary> _decodeSourceBoundaries(Object? source) {
   if (source == null) return const [];

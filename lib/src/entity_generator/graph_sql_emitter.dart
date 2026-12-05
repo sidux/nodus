@@ -77,6 +77,7 @@ String emitEntityGraphSupabaseSql(EntityGraphSpec graph) {
         includeSharedTables: index == 0,
         includeOrderScopeTable: index == 0 && hasOrderedEntity,
         includeEntityPull: false,
+        pushGuard: graph.defaultSyncTarget?.pushGuard,
       ).trim(),
     );
   }

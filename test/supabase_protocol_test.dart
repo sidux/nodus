@@ -275,6 +275,22 @@ void main() {
     );
   });
 
+  test('a push guard pauses the work instead of rejecting it', () async {
+    final fixture = _errorFixture(pushPausedSqlState);
+    addTearDown(fixture.dispose);
+
+    await expectLater(
+      fixture.backend.push(_createWork()),
+      throwsA(
+        isA<RetryableSyncException>().having(
+          (error) => error.code,
+          'code',
+          pausedSyncCode,
+        ),
+      ),
+    );
+  });
+
   test(
     'malformed pull booleans become typed server-contract rejections',
     () async {

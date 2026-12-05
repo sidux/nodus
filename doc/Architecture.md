@@ -2911,6 +2911,26 @@ transition refused to relationship editors while a referrer is active, is
 likewise decided remotely; the application flow reads the same projection to
 take the allowed path, and the server refuses a stale one.
 
+A target MAY name one push guard in `nodus.lock`: an application SQL
+predicate that every generated push function asks, with the entity type name,
+right after authentication. Account-level access that is not a row grant, such
+as a paid plan, is decided there, once for the whole target, never per entity
+or in feature code. A refusal raises SQLSTATE `PN402`, which adapters map to
+retryable `sync_paused` work: the outbound queue keeps the work and retries it
+with backoff, so nothing is rolled back while access is suspended. Pulls are
+never guarded, so a paused account still receives the changes, including the
+server-authored field that restores its access.
+
+A target MAY name one push guard in `nodus.lock`: an application SQL
+predicate that every generated push function asks, with the entity type name,
+right after authentication. Account-level access that is not a row grant, such
+as a paid plan, is decided there, once for the whole target, never per entity
+or in feature code. A refusal raises SQLSTATE `PN402`, which adapters map to
+retryable `sync_paused` work: the outbound queue keeps the work and retries it
+with backoff, so nothing is rolled back while access is suspended. Pulls are
+never guarded, so a paused account still receives the changes, including the
+server-authored field that restores its access.
+
 Direct table writes that bypass optimistic concurrency, idempotency, capture,
 or authorization are forbidden for ordinary clients.
 

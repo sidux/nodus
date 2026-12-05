@@ -14,6 +14,7 @@ String emitSupabaseSql(
   bool includeSharedTables = true,
   bool? includeOrderScopeTable,
   bool includeEntityPull = true,
+  String? pushGuard,
 }) {
   final buffer = StringBuffer()
     ..writeln('-- GENERATED FILE. DO NOT EDIT.')
@@ -285,6 +286,7 @@ String emitSupabaseSql(
     activitySource: activitySource,
     activeRelationship: activeRelationship,
     includePull: includeEntityPull,
+    pushGuard: pushGuard,
   );
   return buffer.toString();
 }
@@ -2964,12 +2966,21 @@ void _emitSyncInfrastructure(
     );
 }
 
+/// Refuses the batch while [guard] withholds the entity type from the
+/// caller, with [pushPausedSqlState] so the client keeps the work queued.
+String _pushGuardSql(String guard, EntitySpec spec) =>
+    "  if not $guard('${spec.className}') then\n"
+    "    raise exception 'Sync is paused for this account' "
+    "using errcode = '$pushPausedSqlState';\n"
+    '  end if;\n';
+
 void _emitEntityFunctions(
   StringBuffer buffer,
   EntitySpec spec, {
   EntitySpec? activitySource,
   ActiveRelationshipCollectionSpec? activeRelationship,
   required bool includePull,
+  String? pushGuard,
 }) {
   final supportsRelationshipReplace =
       activeRelationship?.cardinality == Cardinality.bounded;
@@ -3172,6 +3183,7 @@ void _emitEntityFunctions(
         "    raise exception 'Authentication required' using errcode = '42501';",
       )
       ..writeln('  end if;')
+      ..write(pushGuard == null ? '' : _pushGuardSql(pushGuard, spec))
       ..writeln(
         "  if public.is_agent_request() and not public.agent_writable("
         "'${spec.className}') then",

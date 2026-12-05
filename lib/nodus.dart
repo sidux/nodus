@@ -726,6 +726,14 @@ sealed class SyncBackendException implements Exception {
   String toString() => '$code: $message';
 }
 
+/// The SQLSTATE a target's push guard raises while an account may not send
+/// work, such as one without a plan. Adapters keep the work queued as
+/// [pausedSyncCode] and retry it later, so nothing is lost or rolled back.
+const pushPausedSqlState = 'PN402';
+
+/// The failure code of outbound work that a push guard paused.
+const pausedSyncCode = 'sync_paused';
+
 final class RetryableSyncException extends SyncBackendException {
   const RetryableSyncException({required super.code, required super.message})
     : super(kind: SyncFailureKind.retryable);

@@ -114,6 +114,36 @@ void main() {
     );
   });
 
+  test('push guards name a configured target and a qualified function', () {
+    NodusLock decode(String guards) => NodusLock.decode('''
+{
+  "formatVersion": 1,
+  "packageName": "tasks_example",
+  "graphName": "TasksExample",
+  "schemaVersion": 1,
+  "targets": ["supabase"],
+  "defaultTarget": "supabase",
+  "pushGuards": $guards
+}
+''');
+
+    final lock = decode('{"supabase": "public.account_may_push"}');
+    expect(lock.pushGuards, {'supabase': 'public.account_may_push'});
+    expect(NodusLock.decode(lock.encode()).pushGuards, lock.pushGuards);
+    expect(
+      () => decode('{"convex": "public.account_may_push"}'),
+      throwsFormatException,
+    );
+    expect(
+      () => decode('{"supabase": "account_may_push"}'),
+      throwsFormatException,
+    );
+    expect(
+      () => decode('{"supabase": "public.may_push(); drop table x"}'),
+      throwsFormatException,
+    );
+  });
+
   test('init derives the graph and owns standard Drift setup', () {
     final root = Directory.systemTemp.createTempSync('nodus_init_');
     addTearDown(() => root.deleteSync(recursive: true));

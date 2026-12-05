@@ -1273,12 +1273,17 @@ final class SyncTargetSpec {
     required this.enumImport,
     required this.valueName,
     required this.wireName,
+    this.pushGuard,
   });
 
   final String enumType;
   final String enumImport;
   final String valueName;
   final String wireName;
+
+  /// The schema-qualified SQL predicate this target's push functions ask,
+  /// with the entity type name, before applying any operation.
+  final String? pushGuard;
 
   String get typeIdentity => '$enumImport#$enumType';
   String get stableIdentity => '$typeIdentity.$valueName';

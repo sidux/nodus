@@ -182,9 +182,22 @@ Commit these files, but never edit them by hand:
 }
 ```
 
-The tools maintain every field above. The one optional, hand-maintained
-section is `sourceBoundaries`, which declares import rules reported by
-`inventory`:
+The tools maintain every field above. Two optional sections are
+maintained by hand. `pushGuards` names, per target, a schema-qualified SQL
+predicate that every generated push function asks with the entity type name
+before applying anything:
+
+```json
+"pushGuards": { "supabase": "public.account_may_push" }
+```
+
+While the predicate answers false, the push raises SQLSTATE `PN402`, and the
+client keeps that work queued as `sync_paused` and retries it later instead
+of rejecting it, so an account whose access is suspended, such as one without
+a plan, loses nothing. Pulls are not guarded. The application owns the
+predicate, created before the generated fragment.
+
+`sourceBoundaries` declares import rules reported by `inventory`:
 
 ```json
 "sourceBoundaries": [

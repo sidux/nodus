@@ -777,6 +777,11 @@ final class SupabaseSyncBackend
       // A deterministic conflict uses a PostgREST status code: PostgREST
       // retries `40001` serialization failures itself, indefinitely.
       'PT409' => VersionConflictException(error.message),
+      // The target's push guard holds this account's work back for now.
+      pushPausedSqlState => RetryableSyncException(
+        code: pausedSyncCode,
+        message: error.message,
+      ),
       // Missing EXECUTE means the request went out without the account's
       // session, which ended mid-request; that is not a verdict on the work.
       '42501' when error.message.startsWith('permission denied for function') =>

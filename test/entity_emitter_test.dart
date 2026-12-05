@@ -1161,6 +1161,26 @@ void main() {
     );
   });
 
+  test('a push guard pauses every push of the target before it applies', () {
+    final guarded = emitSupabaseSql(spec, pushGuard: 'public.may_push');
+
+    expect(
+      guarded,
+      contains(
+        "  if not public.may_push('${spec.className}') then\n"
+        "    raise exception 'Sync is paused for this account' "
+        "using errcode = '$pushPausedSqlState';\n"
+        '  end if;\n',
+      ),
+    );
+    expect(
+      guarded.indexOf('public.may_push('),
+      lessThan(guarded.indexOf('jsonb_array_length(p_operations)')),
+      reason: 'the guard answers before any operation is read',
+    );
+    expect(emitSupabaseSql(spec), isNot(contains('Sync is paused')));
+  });
+
   test('unbounded authenticated reads stay out of graph pull by default', () {
     EntitySpec publicEntity({
       required Cardinality cardinality,
