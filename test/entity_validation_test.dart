@@ -10130,6 +10130,193 @@ abstract class TaskDependency
     );
   });
 
+  test('agent tools offer allowed text values and take a variant that '
+      'references the item it is for', () async {
+    await testBuilder(
+      inferredEntityGraphBuilder(BuilderOptions.empty),
+      _sources('''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+import 'package:nodus/habit.dart';
+import 'package:nodus/task.dart';
+
+sealed class Source {
+  const Source();
+}
+
+final class TaskSource extends Source {
+  const TaskSource(this.taskId);
+
+  @Reference(onDelete: ReferenceDeleteAction.cascade)
+  final LocalId<Task> taskId;
+}
+
+final class HabitSource extends Source {
+  const HabitSource(this.habitId);
+
+  @Reference(onDelete: ReferenceDeleteAction.cascade)
+  final LocalId<Habit> habitId;
+}
+
+/// A plan to start one task or habit.
+@AgentAccess(create: true, edit: true)
+@Entity(cardinality: Cardinality.bounded)
+abstract class Plan implements OwnedBy<Plan, Account>, SoftDeletable {
+  @PersistedVariant()
+  abstract final Source source;
+
+  @Persisted(allowedValues: ['barbell', 'book'])
+  abstract final String? icon;
+}
+''', fileName: 'plan.dart')
+        ..['nodus|lib/task.dart'] = '''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+
+@Entity(cardinality: Cardinality.unbounded)
+abstract class Task implements OwnedBy<Task, Account>, SoftDeletable {
+  abstract final String title;
+}
+'''
+        ..['nodus|lib/habit.dart'] = '''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+
+@Entity(cardinality: Cardinality.unbounded)
+abstract class Habit implements OwnedBy<Habit, Account>, SoftDeletable {
+  abstract final String name;
+}
+'''
+        ..['nodus|lib/account.dart'] = 'final class Account {}',
+      rootPackage: 'nodus',
+      outputs: {
+        'nodus|lib/nodus.g.dart': decodedMatches(anything),
+        'nodus|lib/src/generated/nodus.explain.g.json': decodedMatches(
+          anything,
+        ),
+        'nodus|test/nodus_test_harness.g.dart': decodedMatches(anything),
+        'nodus|lib/src/generated/nodus.runtime.g.dart': decodedMatches(
+          anything,
+        ),
+        'nodus|supabase/nodus/schema.sql': decodedMatches(
+          allOf([
+            matches(
+              RegExp(
+                r'"icon": \{\s*"type": \[\s*"string",\s*"null"\s*\],\s*'
+                r'"enum": \[\s*"barbell",\s*"book",\s*null\s*\]',
+              ),
+            ),
+            matches(
+              RegExp(
+                r'"taskId": \{\s*"type": \[\s*"string",\s*"null"\s*\],\s*'
+                r'"format": "uuid",\s*"description": "Part of `source`',
+              ),
+            ),
+            contains(
+              "'taskId', coalesce(p_arguments -> 'taskId', 'null'::jsonb)",
+            ),
+            contains(
+              "'habitId', coalesce(p_arguments -> 'habitId', 'null'::jsonb)",
+            ),
+          ]),
+        ),
+      },
+    );
+  });
+
+  group('a reference matching its target', () {
+    Map<String, String> sources({String matching = '#habitId'}) =>
+        _sources('''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+import 'package:nodus/habit.dart';
+import 'package:nodus/question.dart';
+
+@Entity(cardinality: Cardinality.bounded)
+abstract class Choice implements OwnedBy<Choice, Account> {
+  @Reference(onDelete: ReferenceDeleteAction.cascade)
+  abstract final LocalId<Habit> habitId;
+
+  @Reference(
+    onDelete: ReferenceDeleteAction.cascade,
+    matching: [$matching],
+  )
+  abstract final LocalId<Question> questionId;
+
+  abstract final String label;
+}
+''', fileName: 'choice.dart')
+          ..['nodus|lib/question.dart'] = '''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+import 'package:nodus/habit.dart';
+
+@Entity(cardinality: Cardinality.bounded)
+abstract class Question implements OwnedBy<Question, Account> {
+  @Reference(onDelete: ReferenceDeleteAction.cascade)
+  abstract final LocalId<Habit> habitId;
+}
+'''
+          ..['nodus|lib/habit.dart'] = '''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+
+@Entity(cardinality: Cardinality.bounded)
+abstract class Habit implements OwnedBy<Habit, Account> {
+  abstract final String name;
+}
+'''
+          ..['nodus|lib/account.dart'] = 'final class Account {}';
+
+    test('names it in one foreign key with the reference', () async {
+      await testBuilder(
+        inferredEntityGraphBuilder(BuilderOptions.empty),
+        sources(),
+        rootPackage: 'nodus',
+        outputs: {
+          'nodus|lib/nodus.g.dart': decodedMatches(anything),
+          'nodus|lib/src/generated/nodus.explain.g.json': decodedMatches(
+            anything,
+          ),
+          'nodus|test/nodus_test_harness.g.dart': decodedMatches(anything),
+          'nodus|lib/src/generated/nodus.runtime.g.dart': decodedMatches(
+            anything,
+          ),
+          'nodus|supabase/nodus/schema.sql': decodedMatches(
+            allOf([
+              contains(
+                'create unique index if not exists questions_id_habit_id_idx '
+                'on public.questions (id, habit_id);',
+              ),
+              contains(
+                '  foreign key (question_id, habit_id) references '
+                'public.questions (id, habit_id) on delete cascade '
+                'deferrable initially deferred',
+              ),
+            ]),
+          ),
+        },
+      );
+    });
+
+    test('refuses a field the target does not hold', () async {
+      final result = await testBuilder(
+        inferredEntityGraphBuilder(BuilderOptions.empty),
+        sources(matching: '#label'),
+        rootPackage: 'nodus',
+      );
+
+      expect(result.succeeded, isFalse);
+      expect(
+        result.errors.join('\n'),
+        contains(
+          '@Reference.matching names `label`, which is not a persisted '
+          'field of `Question`.',
+        ),
+      );
+    });
+  });
+
   test('agent tools derive action values, lock provided rows, move rows, '
       'and keep links free of cycles', () async {
     await testBuilder(

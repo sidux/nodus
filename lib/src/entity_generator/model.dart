@@ -2419,6 +2419,7 @@ final class ReferenceSpec {
     required this.targetCollaboration,
     this.targetRelationshipAccessOperations = const [],
     this.targetActsThroughRelationship = false,
+    this.matchingColumns = const {},
   });
 
   final String targetClassName;
@@ -2450,6 +2451,10 @@ final class ReferenceSpec {
   /// Whether the target's relationship readers act for its owner, so they
   /// also write through this reference (see `RelationshipEditorAccess`).
   final bool targetActsThroughRelationship;
+
+  /// Columns this row and the target must agree on (see
+  /// `Reference.matching`): this row's column to the target's column.
+  final Map<String, String> matchingColumns;
 
   bool get targetReadableByRelationship =>
       targetRelationshipAccessOperations.contains(RlsOperation.select);
@@ -2485,6 +2490,7 @@ final class ReferenceSpec {
       targetRelationshipAccessOperations: List.unmodifiable(normalized),
       targetActsThroughRelationship:
           targetActsThroughRelationship || actsThroughRelationship,
+      matchingColumns: matchingColumns,
     );
   }
 }

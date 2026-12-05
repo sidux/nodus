@@ -761,6 +761,7 @@ final class Reference {
     this.hierarchy = false,
     this.inheritsAccess = false,
     this.inheritsCollaboration = false,
+    this.matching = const [],
   });
 
   /// Domain name of the generated inverse query on the target entity.
@@ -811,6 +812,15 @@ final class Reference {
   /// moves its collaborators with it, and a retiring owner's tree passes with
   /// its root. Requires workflow [CollaborationAccess] on the entity.
   final bool inheritsCollaboration;
+
+  /// Fields this row and the referenced row both hold, which must agree.
+  ///
+  /// Each names a field of this entity and the target's field of the same
+  /// name and type. An answer option that names its habit and its question
+  /// declares `matching: [#habitId]` on the question reference, so it can
+  /// never name one habit while answering another habit's question. Every
+  /// schema-capable target refuses a row whose values differ.
+  final List<Symbol> matching;
 }
 
 /// Selects one entity and the persisted fields that can trigger declared work.

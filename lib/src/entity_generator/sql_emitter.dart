@@ -19,8 +19,30 @@ String emitSupabaseSql(
     ..writeln('-- GENERATED FILE. DO NOT EDIT.')
     ..writeln('-- Source: ${spec.inputImport}')
     ..writeln('-- Entity declarations are the schema source of truth.')
-    ..writeln()
-    ..writeln('create table if not exists public.${spec.tableName} (');
+    ..writeln();
+  // A reference declaring `matching` agrees with its target on those
+  // columns: the target keys them with its id, and this row's foreign key
+  // names them together.
+  final matchingReferences = [
+    for (final field in spec.fields)
+      if (field.reference case final reference?
+          when reference.matchingColumns.isNotEmpty)
+        (field, reference),
+  ];
+  for (final (_, reference) in matchingReferences) {
+    final columns = [
+      EntityConventions.idColumnName,
+      ...reference.matchingColumns.values,
+    ];
+    buffer
+      ..writeln(
+        'create unique index if not exists '
+        '${generatedIndexName(tableName: reference.targetTableName, columns: columns)} '
+        'on public.${reference.targetTableName} (${columns.join(', ')});',
+      )
+      ..writeln();
+  }
+  buffer.writeln('create table if not exists public.${spec.tableName} (');
 
   final columns = spec.fields.map((field) {
     final clauses = <String>[
@@ -121,6 +143,15 @@ String emitSupabaseSql(
         );
       }
     }
+  }
+  for (final (field, reference) in matchingReferences) {
+    columns.add(
+      '  foreign key (${[field.columnName, ...reference.matchingColumns.keys].join(', ')}) '
+      'references public.${reference.targetTableName} '
+      '(${[EntityConventions.idColumnName, ...reference.matchingColumns.values].join(', ')}) '
+      'on delete ${_postgresDeleteAction(reference.onDelete)} '
+      'deferrable initially deferred',
+    );
   }
   for (final index in spec.compoundIndexes.where(
     (candidate) => candidate.unordered,

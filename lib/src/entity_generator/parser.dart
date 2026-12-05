@@ -4644,6 +4644,69 @@ ReferenceSpec _parseReference(
       element: field,
     );
   }
+  final matchingColumns = <String, String>{};
+  for (final symbol in annotation.peek('matching')?.listValue ?? const []) {
+    final name = symbol.toSymbolValue()!;
+    String column(ClassElement entity) {
+      final candidate = entity.fields
+          .where(
+            (candidate) =>
+                candidate.name == name &&
+                !candidate.isStatic &&
+                !candidate.isOriginGetterSetter &&
+                !_transientChecker.hasAnnotationOf(candidate),
+          )
+          .firstOrNull;
+      if (candidate == null) {
+        throw InvalidGenerationSourceError(
+          '$annotationName.matching names `$name`, which is not a persisted '
+          'field of `${entity.name}`.',
+          element: field,
+        );
+      }
+      if (entity == target &&
+          candidate.type.getDisplayString() !=
+              owner.fields
+                  .singleWhere((other) => other.name == name)
+                  .type
+                  .getDisplayString()) {
+        throw InvalidGenerationSourceError(
+          '$annotationName.matching names `$name`, which has another type '
+          'on `${target.name}`.',
+          element: field,
+        );
+      }
+      final persistedObject = _persistedChecker.firstAnnotationOf(candidate);
+      final persisted = persistedObject == null
+          ? null
+          : ConstantReader(persistedObject);
+      return persisted?.peek('column')?.isNull ?? true
+          ? snakeCase(name)
+          : persisted!.read('column').stringValue;
+    }
+
+    if (name == fieldName) {
+      throw InvalidGenerationSourceError(
+        '$annotationName.matching cannot name the reference itself.',
+        element: field,
+      );
+    }
+    final ownColumn = column(owner);
+    if (matchingColumns.containsKey(ownColumn)) {
+      throw InvalidGenerationSourceError(
+        '$annotationName.matching names `$name` twice.',
+        element: field,
+      );
+    }
+    matchingColumns[ownColumn] = column(target);
+  }
+  if (matchingColumns.isNotEmpty && onDelete == ReferenceDeleteAction.setNull) {
+    throw InvalidGenerationSourceError(
+      '$annotationName.matching cannot clear the reference on delete: it '
+      'would clear the matching fields too.',
+      element: field,
+    );
+  }
   return ReferenceSpec(
     targetClassName: target.name!,
     targetInputImport: target.library.uri.toString(),
@@ -4686,6 +4749,7 @@ ReferenceSpec _parseReference(
               operation != RlsOperation.update || targetHasClientMutation,
         )
         .toList(growable: false),
+    matchingColumns: Map.unmodifiable(matchingColumns),
   );
 }
 

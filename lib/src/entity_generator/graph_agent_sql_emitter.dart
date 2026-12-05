@@ -2278,10 +2278,7 @@ Map<String, Object?>? _schema(FieldSpec field, [EntitySpec? owner]) {
     final variant = owner?.persistedVariants
         .where((candidate) => candidate.name == variantName)
         .firstOrNull;
-    if (variant == null ||
-        variant.storageFields.any((f) => f.reference != null)) {
-      return null;
-    }
+    if (variant == null) return null;
   }
   final flags = field.scalarValue?.flags;
   final Map<String, Object?> schema;
@@ -2295,6 +2292,10 @@ Map<String, Object?>? _schema(FieldSpec field, [EntitySpec? owner]) {
     schema = {'type': 'string', 'enum': field.enumWireValues};
   } else {
     schema = switch (field.sqlType) {
+      SqlType.text when field.allowedValues.isNotEmpty => {
+        'type': 'string',
+        'enum': field.allowedValues,
+      },
       SqlType.text => {
         'type': 'string',
         'minLength': ?field.minLength,

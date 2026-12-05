@@ -1964,6 +1964,18 @@ write of an answer, from any writer; the application calls the generated
 log, its agent tools take `answers` keyed by question id and replace the
 check-in's answers with them.
 
+#### Declared matching references
+
+A reference whose row and target both hold another reference that must agree
+declares it once with `@Reference(matching: [#field])`: an answer option that
+names its habit and its question names the question's habit, never another.
+Each named field exists on both entities with the same type. A
+schema-capable target keys the target's id with those columns and gives the
+row one foreign key over the reference and them, so any writer, agents
+included, is refused a row whose values differ. Such a reference cannot clear
+itself on delete, which would clear the matching fields too. Handwritten SQL
+MUST NOT repeat the rule.
+
 #### Declared no-cycle links
 
 An activatable link entity between two rows of one entity declares
@@ -2942,9 +2954,10 @@ limited to the rows the caller owns; `hide` names fields agents read but
 never set. A declared action that moves a row into another order scope,
 such as `reparent`, joins with `@AgentTool` and lands last there, the server
 refusing a cycle. A `PersistedScalarValue<int>` bit set named by
-`@ScalarFlags` is read and written as a list of those names, and a persisted
-variant's fields are separate arguments of which setting one clears the
-others. An agent may not take a status edge declared `relationshipBlockedBy`
+`@ScalarFlags` is read and written as a list of those names, a text field
+with `allowedValues` offers exactly those values, and a persisted variant's
+fields, references included, are separate arguments of which setting one
+clears the others; a referenced row must be one the caller may use. An agent may not take a status edge declared `relationshipBlockedBy`
 while its check is pending.
 A member operation with an `agentTool` name joins the surface; it runs on the
 caller's `DayRoot` for today and returns the root's members in order.
