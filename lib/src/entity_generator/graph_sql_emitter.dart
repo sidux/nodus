@@ -1066,7 +1066,7 @@ revoke all on function public.$publishFunction(uuid, uuid) from $supabaseApiRole
               .singleWhere((field) => field.name == 'status')
               .columnName,
         if (relationship.deletedAtField case final field?) field.columnName,
-      }.join(', ');
+      };
       final oldAudience = _relationshipAudienceSelect(
         graph,
         relationship,
@@ -1086,6 +1086,10 @@ revoke all on function public.$publishFunction(uuid, uuid) from $supabaseApiRole
                 '      );',
           )
           .join('\n');
+      // Generated patches assign every column, so `update of` alone fires on
+      // every edit; only a change to a watched value moves access.
+      String watched(String rowAlias) =>
+          watchedColumns.map((column) => '$rowAlias.$column').join(', ');
       sections.add(
         '''-- Access publication for ${relationship.className}.${targetField.name}.
 
@@ -1098,6 +1102,10 @@ as \$\$
 declare
   audience_user_id uuid;
 begin
+  if tg_op = 'UPDATE'
+     and row(${watched('old')}) is not distinct from row(${watched('new')}) then
+    return new;
+  end if;
   if tg_op <> 'INSERT' then
     for audience_user_id in $oldAudience loop
 ${publications('old')}
@@ -1116,7 +1124,7 @@ revoke all on function public.$functionName() from $supabaseApiRoles;
 drop trigger if exists ${relationship.tableName}_${targetField.columnName}_publish_access
 on public.${relationship.tableName};
 create trigger ${relationship.tableName}_${targetField.columnName}_publish_access
-after insert or update of $watchedColumns or delete
+after insert or update of ${watchedColumns.join(', ')} or delete
 on public.${relationship.tableName}
 for each row execute function public.$functionName();''',
       );

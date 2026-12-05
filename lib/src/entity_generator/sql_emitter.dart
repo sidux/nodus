@@ -1398,25 +1398,6 @@ $indentedInsert
       end if;''';
 }
 
-String _collaborationPublicationSql(EntitySpec spec) {
-  final collaboration = spec.security.collaboration;
-  if (collaboration == null || !collaboration.isDirect) return '';
-  return '''
-do \$\$
-begin
-  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
-     and not exists (
-       select 1 from pg_publication_tables
-       where pubname = 'supabase_realtime'
-         and schemaname = 'public'
-         and tablename = '${collaboration.membershipTable}'
-     ) then
-    alter publication supabase_realtime add table public.${collaboration.membershipTable};
-  end if;
-end;
-\$\$;''';
-}
-
 String _collaborationCommandSql(EntitySpec spec) {
   final collaboration = spec.security.collaboration;
   if (collaboration == null || !collaboration.isDirect) {
@@ -2710,24 +2691,6 @@ void _emitSyncInfrastructure(
   required bool includeOrderScopeTable,
 }) {
   final ownerColumn = spec.ownerField.columnName;
-  buffer
-    ..writeln()
-    ..writeln('do \$\$')
-    ..writeln('begin')
-    ..writeln(
-      "  if exists (select 1 from pg_publication where pubname = "
-      "'supabase_realtime') and not exists (select 1 from "
-      "pg_publication_tables where pubname = 'supabase_realtime' and "
-      "schemaname = 'public' and tablename = '${spec.tableName}') then",
-    )
-    ..writeln(
-      '    alter publication supabase_realtime add table '
-      'public.${spec.tableName};',
-    )
-    ..writeln('  end if;')
-    ..writeln('end;')
-    ..writeln('\$\$;')
-    ..writeln(_collaborationPublicationSql(spec));
   if (includeSharedTables) {
     buffer
       ..writeln()
@@ -2829,35 +2792,6 @@ void _emitSyncInfrastructure(
       ..writeln(
         'revoke all on public.local_entity_changes from anon, authenticated;',
       )
-      // Changes published for one user, such as a revoked access, concern
-      // rows that user can no longer read, so realtime on the entity tables
-      // never reports them. The user reads their own addressed changes,
-      // which a pull returns anyway, and realtime signals each one.
-      ..writeln('grant select on public.local_entity_changes to authenticated;')
-      ..writeln(
-        'drop policy if exists local_entity_changes_select_audience '
-        'on public.local_entity_changes;',
-      )
-      ..writeln(
-        'create policy local_entity_changes_select_audience on '
-        'public.local_entity_changes for select to authenticated using '
-        '(audience_user_id = (select auth.uid()));',
-      )
-      ..writeln('do \$\$')
-      ..writeln('begin')
-      ..writeln(
-        "  if exists (select 1 from pg_publication where pubname = "
-        "'supabase_realtime') and not exists (select 1 from "
-        "pg_publication_tables where pubname = 'supabase_realtime' and "
-        "schemaname = 'public' and tablename = 'local_entity_changes') then",
-      )
-      ..writeln(
-        '    alter publication supabase_realtime add table '
-        'public.local_entity_changes;',
-      )
-      ..writeln('  end if;')
-      ..writeln('end;')
-      ..writeln('\$\$;')
       ..writeln()
       // A pull advances its cursor past every committed sequence, so a
       // sequence must never commit after a later one. Writers append to the
@@ -2919,7 +2853,9 @@ void _emitSyncInfrastructure(
       ..writeln(
         'revoke all on public.local_entity_change_recipients '
         'from anon, authenticated;',
-      );
+      )
+      ..writeln()
+      ..write(_changeSignalSql);
   }
   buffer
     ..writeln()
@@ -3944,3 +3880,52 @@ String _sqlLiteral(Object? value) => switch (value) {
 
 String _sqlDefaultLiteral(FieldSpec field) =>
     _sqlLiteral(field.persistedDefaultValue);
+
+/// Wakes each recipient's devices once per transaction through a private
+/// Realtime Broadcast on `nodus:<user id>`, which the
+/// `realtime.messages` policy lets only that account join. A broadcast costs
+/// one message per recipient when a change is recorded, where listening to
+/// table changes keeps Realtime polling the write-ahead log. Signals are a
+/// latency hint, so a database without Realtime records changes unsignalled.
+const _changeSignalSql =
+    '''
+create or replace function public.signal_local_entity_change_recipients()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+declare
+  recipient uuid;
+  signalled text := coalesce(
+    pg_catalog.current_setting('nodus.signalled_recipients', true),
+    ''
+  );
+begin
+  if pg_catalog.to_regprocedure('realtime.send(jsonb, text, text, boolean)')
+      is null then
+    return null;
+  end if;
+  for recipient in select distinct added.user_id from added loop
+    if pg_catalog.strpos(signalled, recipient::text) = 0 then
+      signalled := signalled || recipient::text || ',';
+      perform realtime.send(
+        '{}'::jsonb,
+        'change',
+        'nodus:' || recipient::text,
+        true
+      );
+    end if;
+  end loop;
+  perform pg_catalog.set_config('nodus.signalled_recipients', signalled, true);
+  return null;
+end;
+\$\$;
+revoke all on function public.signal_local_entity_change_recipients() from $supabaseApiRoles;
+drop trigger if exists local_entity_change_recipients_signal
+on public.local_entity_change_recipients;
+create trigger local_entity_change_recipients_signal
+after insert on public.local_entity_change_recipients
+referencing new table as added
+for each statement execute function public.signal_local_entity_change_recipients();
+''';

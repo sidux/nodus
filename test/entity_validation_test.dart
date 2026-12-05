@@ -4605,6 +4605,13 @@ abstract class TaskEvent implements OwnedBy<TaskEvent, Account> {
               'deleted_at or delete',
             ),
             contains(
+              "  if tg_op = 'UPDATE'\n"
+              '     and row(old.task_id, old.goal_id, old.active, '
+              'old.deleted_at) is not distinct from row(new.task_id, '
+              'new.goal_id, new.active, new.deleted_at) then\n'
+              '    return new;',
+            ),
+            contains(
               'for audience_user_id in select distinct candidate.user_id',
             ),
             contains(

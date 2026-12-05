@@ -328,15 +328,8 @@ final class SupabaseSyncBackend
            descriptor.entityType: descriptor,
        }),
        _pullRpcName = definition.pullRpcName {
-    final tables = <String>{
-      for (final descriptor in definition.descriptors) descriptor.tableName,
-      for (final descriptor in definition.descriptors)
-        ?descriptor.collaborationTableName,
-      // Changes addressed to this user, such as a revoked access, which the
-      // entity tables no longer show them.
-      'local_entity_changes',
-    }.toList(growable: false)..sort();
-    _channel = _subscribeGraph(tables);
+    final userId = accountId ?? client.auth.currentUser?.id;
+    _channel = userId == null ? null : _subscribeChangeSignals(userId);
   }
 
   /// Bounds every request so an unanswered one, such as a half-open
@@ -352,7 +345,7 @@ final class SupabaseSyncBackend
   final Map<String, EntityDescriptorBase> _descriptors;
   final String _pullRpcName;
   final StreamController<void> _remoteChanges = StreamController.broadcast();
-  late final RealtimeChannel _channel;
+  late final RealtimeChannel? _channel;
   bool _disposed = false;
 
   @override
@@ -659,7 +652,7 @@ final class SupabaseSyncBackend
   Future<void> disposeRemoteChangeSignals() async {
     if (_disposed) return;
     _disposed = true;
-    await _client.removeChannel(_channel);
+    if (_channel case final channel?) await _client.removeChannel(channel);
     await _remoteChanges.close();
   }
 
@@ -722,29 +715,25 @@ final class SupabaseSyncBackend
     if (!_disposed) _remoteChanges.add(null);
   }
 
-  RealtimeChannel _subscribeGraph(List<String> tables) {
-    var channel = _client.channel('entity-sync:$_pullRpcName');
-    for (final table in tables) {
-      channel = channel.onPostgresChanges(
-        event: PostgresChangeEvent.all,
-        schema: 'public',
-        table: table,
-        callback: (_) => _signalRemoteChange(),
-      );
-    }
-    // Changes committed before the channel joins, or while it rejoins after a
-    // dropped connection, never arrive as events, so catch up once it is live:
-    // when the join succeeds and again when replication reports it is ready.
-    channel = channel.onSystemEvents((payload) {
-      if (payload is Map &&
-          payload['status'] == 'ok' &&
-          payload['extension'] == 'postgres_changes') {
-        _signalRemoteChange();
-      }
-    });
-    return channel.subscribe((status, _) {
-      if (status == RealtimeSubscribeStatus.subscribed) _signalRemoteChange();
-    });
+  /// Listens to the private broadcast the server sends [userId] once per
+  /// transaction that records a change addressed to them. Realtime then only
+  /// relays messages, instead of polling the write-ahead log for changes to
+  /// every synchronized table.
+  RealtimeChannel _subscribeChangeSignals(String userId) {
+    return _client
+        .channel(
+          'nodus:$userId',
+          opts: const RealtimeChannelConfig(private: true),
+        )
+        .onBroadcast(event: 'change', callback: (_) => _signalRemoteChange())
+        // Changes committed before the channel joins, or while it rejoins
+        // after a dropped connection, never arrive as signals, so catch up
+        // once it is live.
+        .subscribe((status, _) {
+          if (status == RealtimeSubscribeStatus.subscribed) {
+            _signalRemoteChange();
+          }
+        });
   }
 
   static List<Object?> _list(Object? value) {

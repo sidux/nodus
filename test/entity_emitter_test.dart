@@ -880,19 +880,26 @@ void main() {
     );
     expect(
       sql,
+      isNot(contains('grant select on public.local_entity_changes')),
+      reason: 'clients read the change log only through the pull',
+    );
+    expect(sql, isNot(contains('supabase_realtime')));
+    expect(
+      sql,
       contains(
-        'create policy local_entity_changes_select_audience on '
-        'public.local_entity_changes for select to authenticated using '
-        '(audience_user_id = (select auth.uid()));',
+        "        'nodus:' || recipient::text,\n"
+        '        true\n',
       ),
-      reason: 'a user reads only changes addressed to them',
+      reason: 'each recipient is woken on its own private topic',
     );
     expect(
       sql,
       contains(
-        'alter publication supabase_realtime add table '
-        'public.local_entity_changes;',
+        'after insert on public.local_entity_change_recipients\n'
+        'referencing new table as added\n'
+        'for each statement',
       ),
+      reason: 'one signal per recipient per statement, not per change row',
     );
     expect(
       sql,
@@ -1119,7 +1126,6 @@ void main() {
     expect(sql, isNot(contains('agent_tool_list_secrets')));
     expect(sql, contains("select p_entity_type = any(array['WorkItem'])"));
     expect(sql, contains('create policy "secrets_agent_scope"'));
-    expect(sql, contains('create policy "local_entity_changes_agent_scope"'));
     expect(sql, isNot(contains('"work_items_agent_scope"')));
     expect(
       sql,
@@ -1402,20 +1408,10 @@ void main() {
     );
     expect(
       sql,
-      contains(
-        'create policy local_entity_changes_select_audience on '
-        'public.local_entity_changes for select to authenticated using '
-        '(audience_user_id = (select auth.uid()));',
-      ),
-      reason: 'a user reads only changes addressed to them',
+      isNot(contains('grant select on public.local_entity_changes')),
+      reason: 'clients read the change log only through the pull',
     );
-    expect(
-      sql,
-      contains(
-        'alter publication supabase_realtime add table '
-        'public.local_entity_changes;',
-      ),
-    );
+    expect(sql, isNot(contains('supabase_realtime')));
     expect(sql, contains('changes.audience_user_id is null'));
     expect(sql, contains('or changes.audience_user_id = auth.uid()'));
     expect(sql, contains("'nextSequence', next_cursor"));

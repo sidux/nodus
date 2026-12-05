@@ -10,10 +10,12 @@ import 'package:test/test.dart';
 import 'support/test_descriptor.dart';
 
 void main() {
-  test('one graph Realtime channel is shared as entity count grows', () async {
+  test('one private change-signal channel per account, however many entity '
+      'types the graph holds', () async {
     final client = SupabaseClient('https://example.invalid', 'test-anon-key');
     final backend = SupabaseSyncBackend.graph(
       client: client,
+      accountId: _accountId,
       definition: _testGraphDefinition(
         descriptors: [
           const TestDescriptor<_TestEntity>(),
@@ -31,14 +33,34 @@ void main() {
       await client.dispose();
     });
 
-    expect(client.getChannels(), hasLength(1));
+    final channel = client.getChannels().single;
+    expect(channel.topic, 'realtime:nodus:$_accountId');
+    expect(channel.params['config'], containsPair('private', true));
+    final config = channel.params['config'] as Map;
+    expect(config['postgres_changes'] ?? const [], isEmpty);
   });
 
-  test('a joined or rejoined Realtime channel signals a catch-up pull, as '
-      'changes committed before it was live never arrive as events', () async {
+  test('a graph with no account has nothing to listen to', () async {
     final client = SupabaseClient('https://example.invalid', 'test-anon-key');
     final backend = SupabaseSyncBackend.graph(
       client: client,
+      definition: _testGraphDefinition(),
+    );
+    addTearDown(() async {
+      await backend.disposeRemoteChangeSignals();
+      await client.dispose();
+    });
+
+    expect(client.getChannels(), isEmpty);
+  });
+
+  test('a change signal requests a pull, and so does a joined or rejoined '
+      'channel, as changes committed before it was live never arrive as '
+      'signals', () async {
+    final client = SupabaseClient('https://example.invalid', 'test-anon-key');
+    final backend = SupabaseSyncBackend.graph(
+      client: client,
+      accountId: _accountId,
       definition: _testGraphDefinition(),
     );
     addTearDown(() async {
@@ -49,29 +71,20 @@ void main() {
     final subscription = backend.remoteChangeSignals.listen((_) => signals++);
     addTearDown(subscription.cancel);
     final channel = client.getChannels().single;
-    final bindings = [
-      for (final table in ['local_entity_changes', 'notes'])
-        {'event': '*', 'schema': 'public', 'table': table, 'filter': null},
-    ];
 
     // Stands in for the server's join reply, which a test has no socket for.
     // ignore: invalid_use_of_internal_member
-    channel.joinPush.trigger('ok', {
-      'postgres_changes': [
-        for (final (index, binding) in bindings.indexed)
-          {...binding, 'id': index},
-      ],
-    });
+    channel.joinPush.trigger('ok', {});
     await pumpEventQueue();
     expect(signals, 1, reason: 'the join succeeded');
 
-    channel.trigger('system', {
-      'status': 'ok',
-      'extension': 'postgres_changes',
-      'message': 'Subscribed to PostgreSQL',
-    });
+    channel.trigger('broadcast', {'event': 'change', 'payload': {}});
     await pumpEventQueue();
-    expect(signals, 2, reason: 'replication is live');
+    expect(signals, 2, reason: 'a change was addressed to the account');
+
+    channel.trigger('broadcast', {'event': 'other', 'payload': {}});
+    await pumpEventQueue();
+    expect(signals, 2, reason: 'only change signals request a pull');
   });
 
   test('snapshot lookup uses an RLS table read instead of an RPC', () async {
@@ -780,3 +793,5 @@ final class _SupabaseFixture {
 final class _TestEntity {}
 
 final class _OtherEntity {}
+
+const _accountId = 'a0000000-0000-7000-8000-0000000000a1';

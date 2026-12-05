@@ -3078,10 +3078,14 @@ The architecture MUST make common costs explicit and bounded:
   earlier work waiting out a retry holds later work for that target, so an
   operation never reaches the server before an entity it references. Only
   terminally rejected or conflicted work leaves the line;
-- a remote signal also covers changes addressed to one user, such as a
-  revoked access: that user can no longer read the affected rows, so each
-  user may read the change-log rows addressed to them and the adapter
-  listens to those as well as to the entity tables;
+- the remote signal is one private broadcast per account: addressing a
+  change to a user sends that user's topic one message per transaction,
+  and only that account may join the topic. It covers every change the
+  user may pull, a revoked access included, without Realtime polling the
+  write-ahead log, so no synchronized table is published for Realtime;
+- a generated trigger that watches columns compares their old and new
+  values, because generated patches assign every column and `update of`
+  alone would fire on every edit;
 - a target's adapter sends requests only while its own account is signed in
   on the transport; otherwise they fail as retryable, so an account's pending
   work is never judged, and finally rejected, under another identity or none
