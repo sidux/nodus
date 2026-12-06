@@ -306,7 +306,60 @@ void _emitRelationshipAccessPlaceholders(StringBuffer buffer, EntitySpec spec) {
         'from $supabaseApiRoles;',
       );
   }
+  if (spec.relationshipAccessOperations.contains(RlsOperation.select)) {
+    _emitIdSetPlaceholder(
+      buffer,
+      relationshipSelectIdsFunction(spec.tableName),
+    );
+  }
 }
+
+/// Declares the set-returning [function] empty until the graph defines it,
+/// so the policies of earlier entities can already probe it.
+void _emitIdSetPlaceholder(StringBuffer buffer, String function) {
+  buffer
+    ..writeln()
+    ..writeln('create or replace function public.$function()')
+    ..writeln('returns setof uuid language sql immutable security definer')
+    ..writeln(
+      "set search_path = '' as \$\$ select null::uuid where false; \$\$;",
+    )
+    ..writeln(
+      'revoke all on function public.$function() from $supabaseApiRoles;',
+    );
+}
+
+/// The set-returning function holding the ids of [tableName] rows the caller
+/// reads through relationships.
+String relationshipSelectIdsFunction(String tableName) =>
+    '${tableName}_relationship_select_ids';
+
+/// The set-returning function holding the ids of [tableName] rows the caller
+/// collaborates on as an accepted member.
+String collaboratorIdsFunction(String tableName) =>
+    '${tableName}_collaborator_ids';
+
+/// The set-returning function holding the ids of [tableName] rows the caller
+/// reads as a member in any readable state.
+String viewerIdsFunction(String tableName) => '${tableName}_viewer_ids';
+
+/// Row [idExpression] is in the set [function] returns. A row policy
+/// evaluates the set once per statement, instead of walking memberships,
+/// lineages or relationships for every row it filters.
+String _idSetProbe(String idExpression, String function) =>
+    '$idExpression in (select public.$function())';
+
+/// Relationship access to row [idExpression] of [tableName] for [operation]
+/// in a row policy. A select scans many rows, so it probes the set of rows
+/// the caller reaches; writes name single rows, which the per-row predicate
+/// checks more cheaply.
+String _relationshipPolicyExpression(
+  String tableName,
+  RlsOperation operation,
+  String idExpression,
+) => operation == RlsOperation.select
+    ? _idSetProbe(idExpression, relationshipSelectIdsFunction(tableName))
+    : 'public.is_${tableName}_relationship_${operation.name}($idExpression)';
 
 void _emitCollaborationTable(StringBuffer buffer, EntitySpec spec) {
   final collaboration = spec.security.collaboration;
@@ -360,6 +413,10 @@ void _emitCollaborationTable(StringBuffer buffer, EntitySpec spec) {
           'revoke all on function public.is_${spec.tableName}_viewer(uuid) '
           'from $supabaseApiRoles;',
         );
+      _emitIdSetPlaceholder(buffer, viewerIdsFunction(spec.tableName));
+    }
+    if (collaboration != null) {
+      _emitIdSetPlaceholder(buffer, collaboratorIdsFunction(spec.tableName));
     }
     if (collaboration?.separatesEditors ?? false) {
       buffer
@@ -457,6 +514,27 @@ void _emitCollaborationTable(StringBuffer buffer, EntitySpec spec) {
     ..writeln(
       'grant execute on function public.is_${spec.tableName}_collaborator(uuid) '
       'to authenticated;',
+    )
+    ..writeln(
+      'create or replace function public.'
+      '${collaboratorIdsFunction(spec.tableName)}()',
+    )
+    ..writeln('returns setof uuid language sql stable security definer')
+    ..writeln("set search_path = '' as \$\$")
+    ..writeln(
+      '  select member.${collaboration.entityForeignKey} from '
+      'public.${collaboration.membershipTable} member where '
+      'member.${collaboration.userForeignKey} = (select auth.uid()) and '
+      'member.$activeField;',
+    )
+    ..writeln('\$\$;')
+    ..writeln(
+      'revoke all on function public.'
+      '${collaboratorIdsFunction(spec.tableName)}() from $supabaseApiRoles;',
+    )
+    ..writeln(
+      'grant execute on function public.'
+      '${collaboratorIdsFunction(spec.tableName)}() to authenticated;',
     )
     ..writeln(
       'create policy ${collaboration.membershipTable}_select on '
@@ -609,6 +687,7 @@ void _emitRls(
       activitySource,
       subject,
       operations: const {RlsOperation.select},
+      policy: true,
     );
     final sourceWriteAccess = _activitySourceAccessExpression(
       activitySource,
@@ -676,8 +755,11 @@ void _emitRls(
             spec,
             operation,
             principal == RlsPrincipal.relationship
-                ? 'public.is_${spec.tableName}_relationship_${operation.name}('
-                      '${spec.tableName}.${spec.idField.columnName})'
+                ? _relationshipPolicyExpression(
+                    spec.tableName,
+                    operation,
+                    '${spec.tableName}.${spec.idField.columnName}',
+                  )
                 : ownership == null
                 ? _principalExpression(spec, principal, operation: operation)
                 : '(${_principalExpression(spec, principal, operation: operation)})'
@@ -720,22 +802,37 @@ String _activitySourceAccessExpression(
     RlsOperation.select,
     RlsOperation.update,
   },
+  bool policy = false,
 }) {
   final expressions = source.security.grants
       .where((grant) => operations.contains(grant.operation))
       .map(
-        (grant) => principalByIdExpression(
-          source,
-          grant.principal,
-          idExpression,
-          operation: grant.operation,
-        ),
+        (grant) =>
+            policy &&
+                grant.operation == RlsOperation.select &&
+                grant.principal == RlsPrincipal.collaborator
+            ? _idSetProbe(
+                idExpression,
+                collaboratorIdsFunction(source.tableName),
+              )
+            : principalByIdExpression(
+                source,
+                grant.principal,
+                idExpression,
+                operation: grant.operation,
+              ),
       )
       .toSet();
   if (operations.contains(RlsOperation.select) &&
       source.relationshipAccessOperations.contains(RlsOperation.select)) {
     expressions.add(
-      'public.is_${source.tableName}_relationship_select($idExpression)',
+      policy
+          ? _relationshipPolicyExpression(
+              source.tableName,
+              RlsOperation.select,
+              idExpression,
+            )
+          : 'public.is_${source.tableName}_relationship_select($idExpression)',
     );
   }
   return expressions.isEmpty ? 'false' : expressions.join(' or ');
@@ -763,6 +860,7 @@ String _guardRlsWithReferenceAccess(
   final access = _accessReferenceExpression(
     spec,
     idFor: (field) => '${spec.tableName}.${field.columnName}',
+    policy: operation == RlsOperation.select,
   );
   return '($grantedExpression) and ($access)';
 }
@@ -805,10 +903,13 @@ String _principalExpression(
               spec,
               idFor: (field) => '${spec.tableName}.${field.columnName}',
               write: operation != RlsOperation.select,
+              policy: true,
             ),
-    RlsPrincipal.relationship =>
-      'public.is_${spec.tableName}_relationship_${operation.name}('
-          '${spec.tableName}.${spec.idField.columnName})',
+    RlsPrincipal.relationship => _relationshipPolicyExpression(
+      spec.tableName,
+      operation,
+      '${spec.tableName}.${spec.idField.columnName}',
+    ),
   };
 }
 
@@ -827,11 +928,13 @@ String _referenceInsertExpression(
 }
 
 /// Access derived from referenced targets. A [write] requires edit rights
-/// wherever a target separates editors from read-only collaborators.
+/// wherever a target separates editors from read-only collaborators. A row
+/// [policy] probes relationship reads as a set.
 String _accessReferenceExpression(
   EntitySpec spec, {
   required String Function(FieldSpec field) idFor,
   bool write = false,
+  bool policy = false,
 }) {
   return spec.accessReferenceGroups
       .map((group) {
@@ -844,6 +947,7 @@ String _accessReferenceExpression(
                 id,
                 write: write,
                 actsThrough: true,
+                policy: policy,
               );
               return '($allowed)';
             })
@@ -884,6 +988,7 @@ String _targetReadableByIdExpression(
   String idExpression, {
   bool write = false,
   bool actsThrough = false,
+  bool policy = false,
 }) {
   // Seeing a target through a relationship never grants writing through it;
   // a write needs the relationship's update access.
@@ -899,6 +1004,7 @@ String _targetReadableByIdExpression(
           idExpression,
           operation: relationshipOperation,
           write: write,
+          policy: policy,
         ),
       )
       .toSet();
@@ -912,8 +1018,14 @@ String _targetReadableByIdExpression(
     relationshipOperation,
   )) {
     expressions.add(
-      'public.is_${reference.targetTableName}_relationship_'
-      '${relationshipOperation.name}($idExpression)',
+      policy
+          ? _relationshipPolicyExpression(
+              reference.targetTableName,
+              relationshipOperation,
+              idExpression,
+            )
+          : 'public.is_${reference.targetTableName}_relationship_'
+                '${relationshipOperation.name}($idExpression)',
     );
   }
   // Relationship editors acting for the target's owner write through it.
@@ -956,19 +1068,31 @@ String _targetPrincipalByIdExpression(
   String idExpression, {
   RlsOperation operation = RlsOperation.select,
   bool write = false,
+  bool policy = false,
 }) => switch (principal) {
   RlsPrincipal.owner =>
     'public.is_${reference.targetTableName}_owner($idExpression)',
   RlsPrincipal.participant =>
     'public.is_${reference.targetTableName}_participant($idExpression)',
   RlsPrincipal.collaborator =>
-    '${_collaboratorFunction(reference.targetTableName, reference.targetCollaboration, write: write)}'
-        '($idExpression)',
+    policy && !write && reference.targetCollaboration != null
+        ? _idSetProbe(
+            idExpression,
+            collaboratorIdsFunction(reference.targetTableName),
+          )
+        : '${_collaboratorFunction(reference.targetTableName, reference.targetCollaboration, write: write)}'
+              '($idExpression)',
   RlsPrincipal.reference =>
     'public.is_${reference.targetTableName}_reference($idExpression)',
   RlsPrincipal.relationship =>
-    'public.is_${reference.targetTableName}_relationship_${operation.name}('
-        '$idExpression)',
+    policy
+        ? _relationshipPolicyExpression(
+            reference.targetTableName,
+            operation,
+            idExpression,
+          )
+        : 'public.is_${reference.targetTableName}_relationship_${operation.name}('
+              '$idExpression)',
   RlsPrincipal.authenticated =>
     'exists (select 1 from public.${reference.targetTableName} target '
         'where target.${EntityConventions.idColumnName} = $idExpression)',
@@ -979,8 +1103,10 @@ String _collaborationExpression(EntitySpec spec, {required bool write}) {
   if (collaboration == null) {
     throw StateError('A collaborator grant requires CollaborationAccess.');
   }
-  return '${_collaboratorFunction(spec.tableName, collaboration, write: write)}('
-      '${spec.tableName}.${spec.idField.columnName})';
+  final id = '${spec.tableName}.${spec.idField.columnName}';
+  if (!write) return _idSetProbe(id, collaboratorIdsFunction(spec.tableName));
+  return '${_collaboratorFunction(spec.tableName, collaboration, write: write)}'
+      '($id)';
 }
 
 /// Collaborators read through membership; they write only as editors when
@@ -1000,8 +1126,10 @@ String _collaborationViewerExpression(EntitySpec spec) {
       'A workflow viewer expression requires additional readable states.',
     );
   }
-  return 'public.is_${spec.tableName}_viewer('
-      '${spec.tableName}.${spec.idField.columnName})';
+  return _idSetProbe(
+    '${spec.tableName}.${spec.idField.columnName}',
+    viewerIdsFunction(spec.tableName),
+  );
 }
 
 String _rpcAuthorizationExpression(
