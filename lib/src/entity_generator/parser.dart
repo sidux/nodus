@@ -1332,6 +1332,9 @@ Future<EntitySpec?> parseEntityAsset(
         throughHierarchy: ConstantReader(
           object,
         ).read('throughHierarchy').boolValue,
+        topCycleMessage: ConstantReader(object).read('topCycle').isNull
+            ? null
+            : ConstantReader(object).read('topCycle').stringValue,
       ),
     },
   );

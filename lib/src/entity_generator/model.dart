@@ -1650,6 +1650,7 @@ final class AcyclicSpec {
     required this.cycleMessage,
     this.hierarchyMessage,
     this.throughHierarchy = false,
+    this.topCycleMessage,
   });
 
   final String fromFieldName;
@@ -1657,6 +1658,7 @@ final class AcyclicSpec {
   final String cycleMessage;
   final String? hierarchyMessage;
   final bool throughHierarchy;
+  final String? topCycleMessage;
 }
 
 /// A declared check-in log; see `CheckIns`.

@@ -2000,10 +2000,14 @@ MUST NOT repeat the rule.
 An activatable link entity between two rows of one entity declares
 `@Acyclic(from:, to:, cycle:, hierarchy:)` when its active links must never
 close a cycle, and, with `hierarchy`, never join a row to its ancestors or
-descendants. A schema-capable target enforces it with a trigger on every
-write, reading past row-level security because a cycle may pass through
-links the writer cannot see; the application checks it first through the
-generated `require<Link>`, with the same messages.
+descendants. With `topCycle`, a link to a row under others also counts as a
+link to the row at their top, and only rows at the top lead on, so rows at
+the top never reach one another in a circle that way either, whether a link
+or a move under another row would close it; it needs `hierarchy`. A
+schema-capable target enforces it with a trigger on every write, reading
+past row-level security because a cycle may pass through links the writer
+cannot see; the application checks links first through the generated
+`require<Link>`, with the same messages.
 
 Such a link is the only access path that MAY lead from an entity back to
 itself. Its `to` reference MAY declare

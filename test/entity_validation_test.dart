@@ -10727,6 +10727,123 @@ abstract class GoalStep implements OwnedBy<GoalStep, Account>, Activatable {
     );
   });
 
+  group('a no-cycle link through the tops of a hierarchy', () {
+    Map<String, String> sources({required bool hierarchy}) =>
+        _sources('''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+
+@Entity(cardinality: Cardinality.unbounded)
+abstract class Task implements OwnedBy<Task, Account>, SoftDeletable {
+  @Reference(
+    inverse: 'steps',
+    onDelete: ReferenceDeleteAction.cascade,
+    hierarchy: true,
+  )
+  abstract final LocalId<Task>? parentTaskId;
+}
+''', fileName: 'task.dart')
+          ..['nodus|lib/task_dependency.dart'] =
+              '''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+import 'package:nodus/task.dart';
+
+@Acyclic(
+  from: #taskId,
+  to: #blockerTaskId,
+  cycle: 'That task already waits on this one.',
+  ${hierarchy ? "hierarchy: 'A step already belongs to its task.'," : ''}
+  topCycle: 'Those tasks would wait on each other through their steps.',
+)
+@Entity(
+  cardinality: Cardinality.unbounded,
+  indexes: [CompoundIndex([#taskId, #blockerTaskId], unique: true)],
+)
+abstract class TaskDependency
+    implements OwnedBy<TaskDependency, Account>, Activatable {
+  @OwnerReference()
+  @AccessReference()
+  @Reference(inverse: 'blockerLinks', onDelete: ReferenceDeleteAction.cascade)
+  abstract final LocalId<Task> taskId;
+
+  @Reference(inverse: 'blockedLinks', onDelete: ReferenceDeleteAction.cascade)
+  abstract final LocalId<Task> blockerTaskId;
+}
+'''
+          ..['nodus|lib/account.dart'] = 'final class Account {}';
+
+    test('climbs to the top of each linked row and follows only the links '
+        'of rows at the top, in the app and the schema, on links and '
+        'moves', () async {
+      await testBuilder(
+        inferredEntityGraphBuilder(BuilderOptions.empty),
+        sources(hierarchy: true),
+        rootPackage: 'nodus',
+        outputs: {
+          'nodus|lib/nodus.g.dart': decodedMatches(anything),
+          'nodus|lib/src/generated/nodus.explain.g.json': decodedMatches(
+            anything,
+          ),
+          'nodus|test/nodus_test_harness.g.dart': decodedMatches(anything),
+          'nodus|lib/src/generated/nodus.runtime.g.dart': decodedMatches(
+            allOf([
+              contains(
+                'Future<({LocalId<Task>? parent})?> rowOf(LocalId<Task> id) =>',
+              ),
+              contains('(row) => (parent: row.parentTaskId),'),
+              contains('if (tops.contains(taskId)) {'),
+              contains(
+                "message: 'Those tasks would wait on each other through "
+                "their steps.'",
+              ),
+            ]),
+          ),
+          'nodus|supabase/nodus/schema.sql': decodedMatches(
+            allOf([
+              contains(
+                'where row.id = reach.parent and row.deleted_at is null',
+              ),
+              contains(
+                'where reach.parent is null and link.task_id = reach.id',
+              ),
+              contains(
+                'select 1 from reach where reach.id = new.task_id and '
+                'reach.parent is null',
+              ),
+              contains(
+                "raise exception 'Those tasks would wait on each other "
+                "through their steps.'",
+              ),
+              contains(
+                'create trigger task_dependencies_acyclic_top_move after '
+                'update of parent_task_id on public.tasks',
+              ),
+              contains(
+                'where link.task_id = (select top.id from top) and '
+                'link.active and row.deleted_at is null',
+              ),
+            ]),
+          ),
+        },
+      );
+    });
+
+    test('needs the hierarchy rule', () async {
+      final result = await testBuilder(
+        inferredEntityGraphBuilder(BuilderOptions.empty),
+        sources(hierarchy: false),
+        rootPackage: 'nodus',
+      );
+
+      expect(result.succeeded, isFalse);
+      expect(
+        result.errors.join('\n'),
+        contains('Acyclic.topCycle needs Acyclic.hierarchy: TaskDependency.'),
+      );
+    });
+  });
+
   test('actions require finished linked work and answers match their '
       'questions', () async {
     final sources =

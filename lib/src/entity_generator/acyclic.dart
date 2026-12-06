@@ -41,6 +41,11 @@ final class ResolvedAcyclic {
         'Acyclic.throughHierarchy needs Acyclic.hierarchy: ${link.className}.',
       );
     }
+    if (spec.topCycleMessage != null && spec.hierarchyMessage == null) {
+      throw InvalidGenerationSourceError(
+        'Acyclic.topCycle needs Acyclic.hierarchy: ${link.className}.',
+      );
+    }
     return ResolvedAcyclic._(link, target, from, to);
   }
 
@@ -123,7 +128,57 @@ String emitAcyclicDart(EntityGraphSpec graph, String entityGraphName) {
       ..writeln('      }')
       ..writeln('      frontier = next.difference(visited);')
       ..writeln('      visited.addAll(frontier);')
-      ..writeln('    }')
+      ..writeln('    }');
+    if (rule.spec.topCycleMessage case final message?) {
+      final parentField = parent!.name;
+      // A bounded set holds every row, so each is read in place.
+      final rowOf = rule.target.cardinality == Cardinality.bounded
+          ? 'async => switch (${rule.target.setAccessor}.byPresentId(id)) '
+                '{null => null, final row => (parent: row.$parentField)}'
+          : '=> ${rule.target.setAccessor}.loadPresentById(id)'
+                '.use<({$idType? parent})?>('
+                '(row) => (parent: row.$parentField), ifAbsent: () => null)';
+      buffer
+        ..writeln(
+          '    // A link to a row under others leads to the row at their top,',
+        )
+        ..writeln('    // and only rows at the top lead on.')
+        ..writeln('    Future<({$idType? parent})?> rowOf($idType id) $rowOf;')
+        ..writeln('    final climbed = <$idType>{$to};')
+        ..writeln('    var rows = {$to};')
+        ..writeln('    while (rows.isNotEmpty) {')
+        ..writeln('      final tops = <$idType>{};')
+        ..writeln('      final next = <$idType>{};')
+        ..writeln('      for (final id in rows) {')
+        ..writeln('        switch (await rowOf(id)) {')
+        ..writeln('          case (parent: null):')
+        ..writeln('            tops.add(id);')
+        ..writeln('          case (parent: final parent?):')
+        ..writeln('            next.add(parent);')
+        ..writeln('          case null:')
+        ..writeln('        }')
+        ..writeln('      }')
+        ..writeln('      if (tops.contains($from)) {')
+        ..writeln('        ${refuse(to, message)}')
+        ..writeln('      }')
+        ..writeln('      if (tops.isNotEmpty) {')
+        ..writeln('        next.addAll(')
+        ..writeln('          await ${link}List.all(')
+        ..writeln('            this,')
+        ..writeln(
+          '            where: ${link}Fields.$from.isIn(tops) & '
+          '${link}Fields.${rule.active.name}.equals(true),',
+        )
+        ..writeln(
+          '          ).useAll((links) => {for (final link in links) link.$to}),',
+        )
+        ..writeln('        );')
+        ..writeln('      }')
+        ..writeln('      rows = next.difference(climbed);')
+        ..writeln('      climbed.addAll(rows);')
+        ..writeln('    }');
+    }
+    buffer
       ..writeln('  }')
       ..writeln('}');
   }
@@ -186,6 +241,15 @@ exists (
             sought: 'new.$from',
             skipLink: ' and link.id <> new.id',
           );
+    final topCycle = switch (rule.spec.topCycleMessage) {
+      null => '',
+      final message =>
+        '''
+  if ${_reachesThroughTops(rule, seed: 'select row.id, row.${parent!.columnName} from $targetTable row where row.id = new.$to${_liveRow(rule)}', sought: 'new.$from', skipLink: ' and link.id <> new.id')} then
+    raise exception ${_quote(message)} using errcode = '23514';
+  end if;
+''',
+    };
     buffer.writeln('''
 create or replace function ${rule.function}()
 returns trigger
@@ -200,7 +264,7 @@ begin
 $hierarchy  if $reachesFrom then
     raise exception $cycle using errcode = '23514';
   end if;
-  return new;
+$topCycle  return new;
 end;
 \$\$;
 
@@ -208,6 +272,55 @@ revoke all on function ${rule.function}() from public, anon, authenticated, serv
 drop trigger if exists $trigger on ${rule.table};
 create trigger $trigger before insert or update of $active, $from, $to on ${rule.table} for each row execute function ${rule.function}();
 ''');
+    if (rule.spec.topCycleMessage case final message?) {
+      // Moving a row changes the top its links land on: the top it now
+      // sits under must not lead back to itself.
+      final parentColumn = parent!.columnName;
+      final move = '${rule.function}_top_move';
+      final moveTrigger = '${rule.link.tableName}_acyclic_top_move';
+      final live = _liveRow(rule);
+      final reachesTop = _reachesThroughTops(
+        rule,
+        before:
+            '''
+up(id, parent) as (
+      select row.id, row.$parentColumn from $targetTable row where row.id = new.id
+      union
+      select row.id, row.$parentColumn from $targetTable row join up on row.id = up.parent
+      where true$live
+    ),
+    top(id) as (select up.id from up where up.parent is null),
+    ''',
+        seed:
+            'select row.id, row.$parentColumn from ${rule.table} link '
+            'join $targetTable row on row.id = link.$to '
+            'where link.$from = (select top.id from top) and link.$active'
+            '${_liveLink(rule)}$live',
+        sought: '(select top.id from top)',
+      );
+      buffer.writeln('''
+create or replace function $move()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+begin
+  if new.$parentColumn is not distinct from old.$parentColumn then
+    return new;
+  end if;
+  if $reachesTop then
+    raise exception ${_quote(message)} using errcode = '23514';
+  end if;
+  return new;
+end;
+\$\$;
+
+revoke all on function $move() from public, anon, authenticated, service_role;
+drop trigger if exists $moveTrigger on $targetTable;
+create trigger $moveTrigger after update of $parentColumn on $targetTable for each row execute function $move();
+''');
+    }
     if (parent == null || !rule.spec.throughHierarchy) continue;
     // Moving a row under another closes a cycle when the row already leads
     // to its new parent through links and the rows under it.
@@ -280,5 +393,48 @@ exists (
     select 1 from reach where reach.id = $sought
   )''';
 }
+
+/// Whether climbing from the rows of [seed], an `(id, parent)` select, to
+/// the row at the top of each and following only the active links of rows
+/// at the top reaches [sought] at the top itself; [before] adds common table
+/// expressions ahead of the walk, and [skipLink] leaves out the link a
+/// trigger is writing.
+String _reachesThroughTops(
+  ResolvedAcyclic rule, {
+  required String seed,
+  required String sought,
+  String before = '',
+  String skipLink = '',
+}) {
+  final from = rule.from.columnName;
+  final to = rule.to.columnName;
+  final active = rule.active.columnName;
+  final parent = rule.parent!.columnName;
+  final target = 'public.${rule.target.tableName}';
+  final liveRow = _liveRow(rule);
+  return '''
+exists (
+    with recursive ${before}reach(id, parent) as (
+      $seed
+      union
+      select step.id, step.parent from reach cross join lateral (
+        select row.id, row.$parent as parent from $target row
+        where row.id = reach.parent$liveRow
+        union all
+        select row.id, row.$parent from ${rule.table} link
+        join $target row on row.id = link.$to
+        where reach.parent is null and link.$from = reach.id
+          and link.$active$skipLink${_liveLink(rule)}$liveRow
+      ) step
+    )
+    select 1 from reach where reach.id = $sought and reach.parent is null
+  )''';
+}
+
+String _liveRow(ResolvedAcyclic rule) =>
+    rule.target.hasSoftDeletableCapability ? ' and row.deleted_at is null' : '';
+
+String _liveLink(ResolvedAcyclic rule) =>
+    rule.link.hasSoftDeletableCapability ? ' and link.deleted_at is null' : '';
 
 String _quote(String value) => "'${value.replaceAll("'", "''")}'";

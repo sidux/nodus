@@ -1760,6 +1760,11 @@ final class UndoneAs {
 /// descendants in that entity's hierarchy, and with [throughHierarchy] a row
 /// also leads to the rows sitting under it, so no cycle mixes links with the
 /// hierarchy either, whether a link or a move under another row closes it.
+/// With [topCycle], a link to a row sitting under others also counts as a
+/// link to the row at the top of them, and only rows at the top lead on, so
+/// no rows at the top reach one another in a circle that way either, whether
+/// a link or a move under another row closes it; the target refuses such a
+/// move.
 ///
 /// Every schema-capable target enforces it on every write, and the
 /// application checks it first through the generated `require<Entity>`.
@@ -1773,6 +1778,7 @@ final class Acyclic {
     required this.cycle,
     this.hierarchy,
     this.throughHierarchy = false,
+    this.topCycle,
   });
 
   final Symbol from;
@@ -1788,6 +1794,12 @@ final class Acyclic {
   /// Whether a row leads to the rows sitting under it as it does through a
   /// link, so a cycle may run through both. Needs [hierarchy].
   final bool throughHierarchy;
+
+  /// The message refusing a link that would close a cycle among rows at the
+  /// top of the hierarchy, counting a link to a row under others as a link
+  /// to the row at their top; enforces that rule when set. Needs
+  /// [hierarchy].
+  final String? topCycle;
 }
 
 /// Declares that each row of the entity it annotates answers the question
