@@ -4799,13 +4799,15 @@ abstract class Task implements OwnedBy<Task, Account> {
         contains(
           '$policy((((public.is_tasks_owner(reviews.task_id) or '
           'public.is_tasks_relationship_update(reviews.task_id))) and '
-          '(auth.uid() = reviews.reviewer_id))',
+          '((select auth.uid()) = reviews.reviewer_id))',
         ),
       );
       await expectSql(
         _reviewedTaskSources(referenceInsert: true, ownerWritesThrough: false),
         allOf([
-          contains('$policy(((false) and (auth.uid() = reviews.reviewer_id))'),
+          contains(
+            '$policy(((false) and ((select auth.uid()) = reviews.reviewer_id))',
+          ),
           isNot(contains('public.is_tasks_owner(reviews.task_id)')),
         ]),
       );
@@ -5523,9 +5525,9 @@ abstract class Project implements OwnedBy<Project, Account> {}
               contains('access_path_0.reviewer_id = auth.uid()'),
               contains("access_path_0.status in ('pending', 'accepted')"),
               contains('select new.reviewer_id as user_id'),
-              contains('auth.uid() = reviews.reviewer_id'),
+              contains('(select auth.uid()) = reviews.reviewer_id'),
               contains(
-                "auth.uid() = (current_operation -> 'patch' ->> "
+                "(select auth.uid()) = (current_operation -> 'patch' ->> "
                 "'reviewerId')::uuid",
               ),
               contains(
@@ -9339,6 +9341,72 @@ abstract class Activity implements OwnedBy<Activity, Account> {
   );
 
   test(
+    'indexes every foreign key a partial or owner-led index leaves uncovered',
+    () async {
+      final sources =
+          _sources(r'''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+
+@Entity(cardinality: Cardinality.bounded)
+abstract class Board implements OwnedBy<Board, Account> {
+  final String title = '';
+}
+''', fileName: 'board.dart')
+            ..['nodus|lib/account.dart'] = 'final class Account {}'
+            ..['nodus|lib/board_pin.dart'] = r'''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+import 'package:nodus/board.dart';
+
+@Entity(cardinality: Cardinality.bounded)
+abstract class BoardPin implements OwnedBy<BoardPin, Account>, SoftDeletable {
+  @Indexed(unique: true, scope: IndexScope.owner)
+  @Reference(onDelete: ReferenceDeleteAction.cascade)
+  abstract final LocalId<Board> boardId;
+}
+''';
+
+      await testBuilder(
+        inferredEntityGraphBuilder(BuilderOptions.empty),
+        sources,
+        rootPackage: 'nodus',
+        outputs: {
+          'nodus|lib/nodus.g.dart': decodedMatches(anything),
+          'nodus|lib/src/generated/nodus.explain.g.json': decodedMatches(
+            anything,
+          ),
+          'nodus|test/nodus_test_harness.g.dart': decodedMatches(anything),
+          'nodus|lib/src/generated/nodus.runtime.g.dart': decodedMatches(
+            anything,
+          ),
+          'nodus|supabase/nodus/schema.sql': decodedMatches(
+            allOf([
+              contains(
+                'create unique index if not exists '
+                'board_pins_owner_id_board_id_active_idx on public.board_pins '
+                '(owner_id, board_id) where deleted_at is null;',
+              ),
+              contains(
+                'create index if not exists board_pins_board_id_idx '
+                'on public.board_pins (board_id);',
+              ),
+              contains(
+                'create index if not exists board_pins_owner_id_idx '
+                'on public.board_pins (owner_id);',
+              ),
+              contains(
+                'create index if not exists boards_owner_id_idx '
+                'on public.boards (owner_id);',
+              ),
+            ]),
+          ),
+        },
+      );
+    },
+  );
+
+  test(
     'derives entity-backed collaboration from one workflow declaration',
     () async {
       const goalSource = r'''
@@ -9464,6 +9532,25 @@ abstract class GoalRequirement
                 '  );',
               ),
               isNot(contains("commandName <> 'setCollaborator'")),
+              contains(
+                "(current_row.status = 'pending' and "
+                "(p_patch -> 'status' #>> '{}') = 'accepted'",
+              ),
+              isNot(
+                contains(
+                  "current_row.status = 'declined' and "
+                  "(p_patch -> 'status' #>> '{}') = 'accepted'",
+                ),
+              ),
+              contains(
+                "(current_row.status = 'declined' and "
+                "(p_patch -> 'status' #>> '{}') = 'pending' and "
+                '(public.is_goal_members_owner(p_id)))',
+              ),
+              contains(
+                'create index if not exists goal_members_owner_id_idx '
+                'on public.goal_members (owner_id);',
+              ),
             ]),
           ),
         },

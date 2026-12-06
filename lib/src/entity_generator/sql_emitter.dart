@@ -812,7 +812,7 @@ String _referenceInsertExpression(
       : _accessReferenceExpression(spec, idFor: idFor, write: true);
   if (spec.participantFields.isEmpty) return access;
   final self = spec.participantFields
-      .map((field) => 'auth.uid() = ${idFor(field)}')
+      .map((field) => '(select auth.uid()) = ${idFor(field)}')
       .join(' or ');
   return '($access) and (${spec.participantFields.length == 1 ? self : '($self)'})';
 }
