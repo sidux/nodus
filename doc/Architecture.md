@@ -2891,6 +2891,14 @@ including internal change logs, receipts, and ordering metadata. Revoking API
 role privileges remains required but is not a substitute for RLS defense in
 depth.
 
+An entity table has at most one generated permissive policy per command. Its
+grants are the arms of one disjunction ordered by cost: column comparisons such
+as ownership first, then membership lookups, then relationship paths. Separate
+permissive policies would let the database evaluate an expensive relationship
+path on every row before the owner comparison that already grants it. Generated
+access publishers, which run while the change log is held, use generic plans so
+a connection does not replan their readability query on its first calls.
+
 Migration acceptance verifies effective privileges with ordinary database
 roles after replay; reviewing declarative `GRANT`/`REVOKE` text alone is not
 sufficient. If a target diff engine omits function or table ACL changes, the

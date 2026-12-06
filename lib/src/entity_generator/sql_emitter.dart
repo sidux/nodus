@@ -638,39 +638,65 @@ void _emitRls(
         '($owner = $sourceOwner) and ($sourceWriteAccess));',
       );
   } else {
+    // One permissive policy per command, its grants in ascending cost.
+    // Postgres evaluates the arms of an OR in order and stops at the first
+    // true one, but combines separate permissive policies in an order of its
+    // own, which ran relationship lookups before the owner comparison on
+    // every row.
+    final grantsByOperation = <RlsOperation, List<RlsPrincipal>>{};
     for (final grant in spec.security.grants.where(
       (grant) => grant.principal != RlsPrincipal.relationship,
     )) {
-      final operation = grant.operation.name;
-      final principal = _principalExpression(
-        spec,
-        grant.principal,
-        operation: grant.operation,
+      grantsByOperation
+          .putIfAbsent(grant.operation, () => [])
+          .add(grant.principal);
+    }
+    for (final operation in spec.relationshipAccessOperations) {
+      if (operation == RlsOperation.insert) {
+        throw StateError('Relationship access cannot grant insert.');
+      }
+      grantsByOperation
+          .putIfAbsent(operation, () => [])
+          .add(RlsPrincipal.relationship);
+    }
+    final ownership = _ownershipReferenceExpression(
+      spec,
+      idFor: (field) => '${spec.tableName}.${field.columnName}',
+      rowOwner: '${spec.tableName}.${spec.ownerField.columnName}',
+    );
+    for (final operation in RlsOperation.values) {
+      final principals = grantsByOperation[operation];
+      if (principals == null) continue;
+      principals.sort(
+        (a, b) => _rlsPrincipalCost(a).compareTo(_rlsPrincipalCost(b)),
       );
-      final ownership = _ownershipReferenceExpression(
-        spec,
-        idFor: (field) => '${spec.tableName}.${field.columnName}',
-        rowOwner: '${spec.tableName}.${spec.ownerField.columnName}',
-      );
-      final grantedExpression = ownership == null
-          ? principal
-          : '($principal) and ($ownership)';
-      final expression = _guardRlsWithReferenceAccess(
-        spec,
-        grant.operation,
-        grantedExpression,
-      );
-      final policyName =
-          '${spec.tableName}_${operation}_${grant.principal.name}';
+      final arms = [
+        for (final principal in principals)
+          _guardRlsWithReferenceAccess(
+            spec,
+            operation,
+            principal == RlsPrincipal.relationship
+                ? 'public.is_${spec.tableName}_relationship_${operation.name}('
+                      '${spec.tableName}.${spec.idField.columnName})'
+                : ownership == null
+                ? _principalExpression(spec, principal, operation: operation)
+                : '(${_principalExpression(spec, principal, operation: operation)})'
+                      ' and ($ownership)',
+          ),
+      ];
+      final expression = arms.length == 1
+          ? arms.single
+          : arms.map((arm) => '($arm)').join(' or ');
+      final policyName = '${spec.tableName}_${operation.name}';
       buffer
         ..writeln(
           'drop policy if exists $policyName on public.${spec.tableName};',
         )
         ..write(
           'create policy $policyName on public.${spec.tableName} '
-          'for $operation to authenticated',
+          'for ${operation.name} to authenticated',
         );
-      switch (grant.operation) {
+      switch (operation) {
         case RlsOperation.select:
         case RlsOperation.delete:
           buffer.writeln(' using ($expression);');
@@ -679,34 +705,6 @@ void _emitRls(
         case RlsOperation.update:
           buffer.writeln(' using ($expression) with check ($expression);');
       }
-    }
-  }
-  for (final operation in spec.relationshipAccessOperations) {
-    final policyName = '${spec.tableName}_${operation.name}_relationship';
-    final relationshipExpression =
-        'public.is_${spec.tableName}_relationship_${operation.name}('
-        '${spec.tableName}.${spec.idField.columnName})';
-    final expression = _guardRlsWithReferenceAccess(
-      spec,
-      operation,
-      relationshipExpression,
-    );
-    buffer
-      ..writeln(
-        'drop policy if exists $policyName on public.${spec.tableName};',
-      )
-      ..write(
-        'create policy $policyName on public.${spec.tableName} '
-        'for ${operation.name} to authenticated',
-      );
-    switch (operation) {
-      case RlsOperation.select:
-      case RlsOperation.delete:
-        buffer.writeln(' using ($expression);');
-      case RlsOperation.update:
-        buffer.writeln(' using ($expression) with check ($expression);');
-      case RlsOperation.insert:
-        throw StateError('Relationship access cannot grant insert.');
     }
   }
   buffer
@@ -742,6 +740,17 @@ String _activitySourceAccessExpression(
   }
   return expressions.isEmpty ? 'false' : expressions.join(' or ');
 }
+
+/// Relative cost of a grant's row check: column comparisons first, then
+/// membership lookups, then relationship paths that walk links and lineages.
+int _rlsPrincipalCost(RlsPrincipal principal) => switch (principal) {
+  RlsPrincipal.authenticated => 0,
+  RlsPrincipal.owner => 1,
+  RlsPrincipal.participant => 2,
+  RlsPrincipal.collaborator => 3,
+  RlsPrincipal.reference => 4,
+  RlsPrincipal.relationship => 5,
+};
 
 String _guardRlsWithReferenceAccess(
   EntitySpec spec,

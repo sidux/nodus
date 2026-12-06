@@ -1000,6 +1000,9 @@ grant execute on function public.is_${target.tableName}_relationship_${operation
             '  from public.${target.tableName} child\n'
             '  where child.${parent.columnName} = p_target_id;\n',
     };
+    // Publishers plan a large readability query on every call; a generic plan
+    // spares the replanning Postgres does for each connection's first calls,
+    // while the change log is locked.
     final publishFunction = 'publish_${target.tableName}_relationship_access';
     sections.add(
       '''-- Ordered snapshots and revocations for relationship-derived ${target.className} access.
@@ -1011,6 +1014,7 @@ create or replace function public.$publishFunction(
 language plpgsql
 security definer
 set search_path = ''
+set plan_cache_mode = force_generic_plan
 as \$\$
 declare
   target_row public.${target.tableName};
@@ -2366,6 +2370,9 @@ String _emitReferenceAccessPropagationSql(EntityGraphSpec graph) {
       continue;
     }
 
+    // Publishers plan a large readability query on every call; a generic plan
+    // spares the replanning Postgres does for each connection's first calls,
+    // while the change log is locked.
     final functionName = 'publish_${target.tableName}_reference_access';
     final body = StringBuffer();
     for (final (dependent, fields) in dependents) {
@@ -2458,6 +2465,7 @@ create or replace function public.$functionName(
 language plpgsql
 security definer
 set search_path = ''
+set plan_cache_mode = force_generic_plan
 as \$\$
 begin
 $body  return;
