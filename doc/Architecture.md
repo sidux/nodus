@@ -1651,7 +1651,8 @@ collaborator of a row then collaborates on every descendant with the edit
 permission held on that ancestor, and the most permissive of direct and
 inherited membership applies. Other readable states, such as a pending
 invitation, reveal only the row they name. The same lineage helper resolves
-membership in every collaborator check, audience, and publication; a change
+membership in every collaborator check, audience, and publication, and its
+depth-capped downward counterpart in the access sets of select policies; a change
 of membership publishes the whole subtree to that member, and moving a
 subtree publishes it to the collaborators of its old and new ancestors.
 Feature code MUST NOT reconstruct descendants from a bounded
@@ -2910,6 +2911,16 @@ permissive policies would let the database evaluate an expensive relationship
 path on every row before the owner comparison that already grants it. Generated
 access publishers, which run while the change log is held, use generic plans so
 a connection does not replan their readability query on its first calls.
+
+A select policy probes membership and relationship access as sets rather than
+walking memberships, lineages, and links upward from every row it filters.
+Generated set-returning functions start from the caller's own memberships and
+readable rows, walk down through inherited descendants and every relationship
+path, and return the identities they reach; the policy tests the row's identity
+against that set, which the database evaluates once per statement. Each set
+covers exactly the paths of the per-row predicate it stands for, which remains
+the authority for write policies and single-row checks in generated functions,
+since those name one row.
 
 Migration acceptance verifies effective privileges with ordinary database
 roles after replay; reviewing declarative `GRANT`/`REVOKE` text alone is not

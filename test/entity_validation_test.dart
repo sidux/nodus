@@ -3863,12 +3863,29 @@ abstract class Document implements OwnedBy<Document, Account>, Component {
               predicate<String>(
                 (sql) =>
                     _sqlPolicy(sql, 'documents_select').contains(
-                      'public.is_documents_relationship_select(documents.id)',
+                      'documents.id in (select '
+                      'public.documents_relationship_select_ids())',
                     ) &&
                     _sqlPolicy(sql, 'documents_update').contains(
                       'public.is_documents_relationship_update(documents.id)',
                     ),
                 'reaches the document through its composing task',
+              ),
+              predicate<String>(
+                (sql) => _sqlIdSetBody(sql, 'documents_relationship_select_ids')
+                    .contains(
+                      'select access_path_0.document_id from public.tasks '
+                      'access_path_0 where access_path_0.deleted_at is null and '
+                      'access_path_0.document_id is not null and '
+                      'access_path_0.id in (select '
+                      'access_path_0_readable_owner.id from public.tasks '
+                      'access_path_0_readable_owner where '
+                      'access_path_0_readable_owner.owner_id = '
+                      '(select auth.uid()) union select '
+                      'access_path_0_readable_collaborator_member.task_id from '
+                      'public.task_members',
+                    ),
+                'lists the documents of the tasks the caller reads',
               ),
               contains('public.is_tasks_owner'),
               contains('public.is_tasks_collaborator'),
@@ -4622,12 +4639,15 @@ abstract class TaskEvent implements OwnedBy<TaskEvent, Account> {
               'member.user_id = auth.uid()',
             ),
             predicate<String>(
-              (sql) => ['select', 'update', 'delete'].every(
-                (operation) => _sqlPolicy(
-                  sql,
-                  'tasks_$operation',
-                ).contains('public.is_tasks_relationship_$operation(tasks.id)'),
-              ),
+              (sql) =>
+                  _sqlPolicy(sql, 'tasks_select').contains(
+                    'tasks.id in (select public.tasks_relationship_select_ids())',
+                  ) &&
+                  ['update', 'delete'].every(
+                    (operation) => _sqlPolicy(sql, 'tasks_$operation').contains(
+                      'public.is_tasks_relationship_$operation(tasks.id)',
+                    ),
+                  ),
               'grants relationship access in the command policies',
             ),
             contains(
@@ -4647,9 +4667,37 @@ abstract class TaskEvent implements OwnedBy<TaskEvent, Account> {
                     'using (((select auth.uid()) = owner_id) or ',
                   ) &&
                   policy.endsWith(
-                    'or (public.is_tasks_relationship_select(tasks.id)));',
+                    'or (tasks.id in (select '
+                    'public.tasks_collaborator_ids())) or (tasks.id in '
+                    '(select public.tasks_relationship_select_ids())));',
                   );
-            }, 'checks the owner before walking relationships'),
+            }, 'checks the owner before probing memberships and relationships'),
+            predicate<String>(
+              (sql) =>
+                  _sqlIdSetBody(sql, 'tasks_relationship_select_ids').contains(
+                    'select access_path_0.task_id from public.goal_task_links '
+                    'access_path_0 where access_path_0.active and '
+                    'access_path_0.deleted_at is null and '
+                    'access_path_0.task_id is not null and '
+                    '(access_path_0.goal_id in (select '
+                    'access_path_0_goal_id_owner.id from public.goals '
+                    'access_path_0_goal_id_owner where '
+                    'access_path_0_goal_id_owner.owner_id = '
+                    '(select auth.uid()) union select '
+                    'access_path_0_goal_id_collaborator_member.goal_id from '
+                    'public.goal_members '
+                    'access_path_0_goal_id_collaborator_member where '
+                    'access_path_0_goal_id_collaborator_member.user_id = '
+                    '(select auth.uid()) and '
+                    'access_path_0_goal_id_collaborator_member.active))',
+                  ) &&
+                  _sqlIdSetBody(sql, 'goals_collaborator_ids').contains(
+                    'select member.goal_id from public.goal_members member '
+                    'where member.user_id = (select auth.uid()) and '
+                    'member.active',
+                  ),
+              'lists the tasks of goals the caller owns or collaborates on',
+            ),
             predicate<String>(
               (sql) =>
                   !RegExp(r'create policy tasks_select_[a-z]+ ').hasMatch(sql),
@@ -4662,8 +4710,12 @@ abstract class TaskEvent implements OwnedBy<TaskEvent, Account> {
               ).contains('target_row.id = p_entity_id'),
               'addresses tasks to relationship audiences',
             ),
-            contains(
-              'public.is_tasks_relationship_select(task_events.task_id)',
+            predicate<String>(
+              (sql) => _sqlPolicy(sql, 'task_events_select').contains(
+                'task_events.task_id in (select '
+                'public.tasks_relationship_select_ids())',
+              ),
+              'reads task events through the task relationship set',
             ),
             contains(
               "public.is_tasks_relationship_select((current_operation -> "
@@ -4884,10 +4936,9 @@ abstract class Task implements OwnedBy<Task, Account> {
             'access_path_0_editor_path_0.task_id = access_path_0.task_id',
           ),
           predicate<String>(
-            (sql) => _sqlPolicy(
-              sql,
-              'reviews_select',
-            ).contains('public.is_reviews_relationship_select(reviews.id)'),
+            (sql) => _sqlPolicy(sql, 'reviews_select').contains(
+              'reviews.id in (select public.reviews_relationship_select_ids())',
+            ),
             'reads the review through its relationship',
           ),
           // They act for its owner on the requests that inherit from it.
@@ -4998,10 +5049,9 @@ abstract class HelperReview implements OwnedBy<HelperReview, Account> {
           ),
           // Editors see who helps and the helper's review; so does the owner.
           predicate<String>(
-            (sql) => _sqlPolicy(
-              sql,
-              'helpers_select',
-            ).contains('public.is_helpers_relationship_select(helpers.id)'),
+            (sql) => _sqlPolicy(sql, 'helpers_select').contains(
+              'helpers.id in (select public.helpers_relationship_select_ids())',
+            ),
             'shows the helpers through the task relationship',
           ),
           contains(
@@ -9726,8 +9776,19 @@ abstract class TaskAttachment
                 'create or replace function public.is_tasks_viewer(p_id uuid)',
               ),
               contains("and member.status in ('accepted', 'pending')"),
-              contains('or (public.is_tasks_viewer(tasks.id))'),
+              contains('or (tasks.id in (select public.tasks_viewer_ids()))'),
               contains('or (public.is_tasks_collaborator(tasks.id))'),
+              predicate<String>(
+                (sql) =>
+                    _sqlIdSetBody(sql, 'tasks_viewer_ids').contains(
+                      "membership_member.status in ('accepted', 'pending')",
+                    ) &&
+                    _sqlIdSetBody(
+                      sql,
+                      'tasks_collaborator_ids',
+                    ).contains("membership_member.status = 'accepted'"),
+                'lists previewed tasks apart from collaborated ones',
+              ),
               predicate<String>(
                 (sql) => changeRecipientsCase(
                   sql,
@@ -9793,14 +9854,14 @@ abstract class TaskAttachment
               ).contains('can_edit'),
               'keeps every accepted member a reader',
             ),
-            contains('or (public.is_tasks_viewer(tasks.id))'),
+            contains('or (tasks.id in (select public.tasks_viewer_ids()))'),
             contains('or (public.is_tasks_editor(tasks.id))'),
             predicate<String>(
               (sql) =>
-                  _sqlPolicy(
-                    sql,
-                    'task_attachments_select',
-                  ).contains('public.is_tasks_collaborator(') &&
+                  _sqlPolicy(sql, 'task_attachments_select').contains(
+                    'task_attachments.task_id in (select '
+                    'public.tasks_collaborator_ids())',
+                  ) &&
                   !_sqlPolicy(
                     sql,
                     'task_attachments_select',
@@ -10986,6 +11047,13 @@ String _sqlFunctionBody(String sql, String signature) {
   if (start < 0) return '';
   return sql.substring(start, sql.indexOf(r'$$;', start));
 }
+
+/// The definition of the generated set-returning function [name], past the
+/// empty placeholder declared before the graph defines it.
+String _sqlIdSetBody(String sql, String name) => _sqlFunctionBody(
+  sql,
+  'public.$name()\nreturns setof uuid language sql stable',
+);
 
 String _sqlPolicy(String sql, String name) {
   final start = sql.indexOf('create policy $name ');
