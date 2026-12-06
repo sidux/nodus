@@ -5,7 +5,7 @@ import 'package:source_gen/source_gen.dart';
 
 import 'member_operations.dart';
 import 'model.dart';
-import 'sql_emitter.dart' show postgresType;
+import 'sql_emitter.dart' show deferChangeSequencesSql, postgresType;
 
 /// SQL for every declared identity, member operation, and day root, applied
 /// through the generated push functions as the calling account.
@@ -602,6 +602,7 @@ begin
   end if;
   root_id := ${identity.sqlFunction}(auth.uid(), today);
 ${assignments.join('\n')}
+  $deferChangeSequencesSql
   perform public.push_${root.tableName}_operations(jsonb_build_array(jsonb_build_object(
     'operationId', gen_random_uuid(),
     'operation', 'create',
@@ -700,7 +701,8 @@ String _push(
     if (ordered != null)
       "'orderedCreate', jsonb_build_object('placement', '$ordered', 'scopeBaseVersion', 0)",
   ];
-  return '''${indent}perform public.push_${entity.tableName}_operations(jsonb_build_array(jsonb_build_object(
+  return '''$indent$deferChangeSequencesSql
+${indent}perform public.push_${entity.tableName}_operations(jsonb_build_array(jsonb_build_object(
 $indent  'operationId', gen_random_uuid(),
 $indent  'operation', '$operation',
 $indent  'entityType', '${entity.className}',

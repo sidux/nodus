@@ -7,6 +7,17 @@ import 'model.dart';
 
 const supabaseApiRoles = 'public, anon, authenticated, service_role';
 
+/// Change-log rows below this sequence are committed. A row is written with a
+/// staged sequence at or above it and receives its committed sequence when
+/// its transaction commits, so only the writing transaction ever sees one.
+const stagedChangeSequenceFloor = 4611686018427387904;
+
+/// Precedes a push a function makes on its caller's behalf: the pushes it
+/// nests then commit their sequences with the transaction instead of taking
+/// the change-log lock as each one answers.
+const deferChangeSequencesSql =
+    "perform pg_catalog.set_config('nodus.change_sequences', 'at_commit', true);";
+
 String emitSupabaseSql(
   EntitySpec spec, {
   EntitySpec? activitySource,
@@ -2802,39 +2813,6 @@ void _emitSyncInfrastructure(
         'revoke all on public.local_entity_changes from anon, authenticated;',
       )
       ..writeln()
-      // A pull advances its cursor past every committed sequence, so a
-      // sequence must never commit after a later one. Writers append to the
-      // log one transaction at a time; the statement trigger runs before the
-      // identity allocates any sequence and holds the lock until commit.
-      ..writeln(
-        'create or replace function public.serialize_local_entity_changes()',
-      )
-      ..writeln('returns trigger')
-      ..writeln('language plpgsql')
-      ..writeln("set search_path = ''")
-      ..writeln('as \$\$')
-      ..writeln('begin')
-      ..writeln(
-        '  perform pg_catalog.pg_advisory_xact_lock('
-        "pg_catalog.hashtextextended('nodus.local_entity_changes', 0));",
-      )
-      ..writeln('  return null;')
-      ..writeln('end;')
-      ..writeln('\$\$;')
-      ..writeln(
-        'revoke all on function public.serialize_local_entity_changes() '
-        'from $supabaseApiRoles;',
-      )
-      ..writeln(
-        'drop trigger if exists local_entity_changes_serialize '
-        'on public.local_entity_changes;',
-      )
-      ..writeln(
-        'create trigger local_entity_changes_serialize before insert on '
-        'public.local_entity_changes for each statement execute function '
-        'public.serialize_local_entity_changes();',
-      )
-      ..writeln()
       // Who may pull each change is decided once, when it is recorded, so a
       // pull reads only the rows addressed to its caller instead of judging
       // every account's history. A change superseded by a later one takes its
@@ -2847,7 +2825,7 @@ void _emitSyncInfrastructure(
       )
       ..writeln(
         '  sequence bigint not null references public.local_entity_changes '
-        '(sequence) on delete cascade,',
+        '(sequence) on delete cascade on update cascade,',
       )
       ..writeln('  primary key (user_id, sequence)')
       ..writeln(');')
@@ -2863,6 +2841,8 @@ void _emitSyncInfrastructure(
         'revoke all on public.local_entity_change_recipients '
         'from anon, authenticated;',
       )
+      ..writeln()
+      ..write(_changeSequencingSql)
       ..writeln()
       ..write(_changeSignalSql);
   }
@@ -3322,7 +3302,7 @@ void _emitEntityFunctions(
       )
       ..writeln('    results := results || jsonb_build_array(receipt_result);')
       ..writeln('  end loop;')
-      ..writeln('  return results;')
+      ..writeln('  return public.settle_local_entity_push(results);')
       ..writeln('end;')
       ..writeln('\$\$;');
   }
@@ -3402,6 +3382,7 @@ void _emitEntityFunctions(
     ..writeln(
       "    where changes.entity_type = '${spec.className}' "
       'and changes.sequence > p_after_sequence '
+      'and changes.sequence < $stagedChangeSequenceFloor '
       'and ((changes.audience_user_id is null and '
       '(${_rpcAuthorizationExpression(spec, RlsOperation.select, 'entity.${spec.idField.columnName}')})) '
       'or changes.audience_user_id = auth.uid())',
@@ -3417,7 +3398,8 @@ void _emitEntityFunctions(
     ..writeln('  else')
     ..writeln(
       '    select coalesce(max(changes.sequence), p_after_sequence) into next_cursor '
-      'from public.local_entity_changes changes;',
+      'from public.local_entity_changes changes '
+      'where changes.sequence < $stagedChangeSequenceFloor;',
     )
     ..writeln('  end if;')
     ..writeln(
@@ -3889,6 +3871,235 @@ String _sqlLiteral(Object? value) => switch (value) {
 
 String _sqlDefaultLiteral(FieldSpec field) =>
     _sqlLiteral(field.persistedDefaultValue);
+
+/// A pull advances its cursor past every committed sequence, so no sequence
+/// may commit after a later one. Writers append to the log concurrently with
+/// staged sequences, and only commit one transaction at a time: under the
+/// change-log lock, which they then hold until commit, they renumber their
+/// staged rows in the order they wrote them, and their addressing follows. A
+/// receipt quoting a staged sequence is rewritten with it, and one whose row a
+/// later change of the same transaction superseded takes the last sequence
+/// committed with it.
+///
+/// A push commits its sequences as it answers, so its results quote them.
+/// Everything else, including a push nested in another function after
+/// `nodus.change_sequences` is set to `at_commit`, commits them through the
+/// deferred trigger.
+const _changeSequencingSql =
+    '''
+create sequence if not exists public.local_entity_changes_staged_sequence
+as bigint minvalue $stagedChangeSequenceFloor start with $stagedChangeSequenceFloor;
+revoke all on sequence public.local_entity_changes_staged_sequence from $supabaseApiRoles;
+
+create or replace function public.stage_local_entity_change()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+begin
+  new.sequence := pg_catalog.nextval('public.local_entity_changes_staged_sequence');
+  return new;
+end;
+\$\$;
+revoke all on function public.stage_local_entity_change() from $supabaseApiRoles;
+drop trigger if exists local_entity_changes_stage on public.local_entity_changes;
+create trigger local_entity_changes_stage
+before insert on public.local_entity_changes
+for each row execute function public.stage_local_entity_change();
+
+create or replace function public.local_entity_committed_result(
+  p_result jsonb,
+  p_sequences jsonb
+) returns jsonb
+language sql
+immutable
+set search_path = ''
+as \$\$
+  select p_result
+    || case when p_sequences ? (p_result ->> 'sequence')
+      then pg_catalog.jsonb_build_object(
+        'sequence', p_sequences -> (p_result ->> 'sequence')
+      )
+      else '{}'::jsonb end
+    || case when pg_catalog.jsonb_typeof(p_result -> 'relatedChanges') = 'array'
+      then pg_catalog.jsonb_build_object('relatedChanges', (
+        select coalesce(pg_catalog.jsonb_agg(
+          case when p_sequences ? (related.value ->> 'sequence')
+            then related.value || pg_catalog.jsonb_build_object(
+              'sequence', p_sequences -> (related.value ->> 'sequence')
+            )
+            else related.value end
+          order by related.ordinality
+        ), '[]'::jsonb)
+        from pg_catalog.jsonb_array_elements(p_result -> 'relatedChanges')
+          with ordinality related
+      ))
+      else '{}'::jsonb end;
+\$\$;
+revoke all on function public.local_entity_committed_result(jsonb, jsonb) from $supabaseApiRoles;
+
+create or replace function public.local_entity_quoted_sequences(p_result jsonb)
+returns setof bigint
+language sql
+immutable
+set search_path = ''
+as \$\$
+  select (p_result ->> 'sequence')::bigint
+  union all
+  select (related.value ->> 'sequence')::bigint
+  from pg_catalog.jsonb_array_elements(
+    case when pg_catalog.jsonb_typeof(p_result -> 'relatedChanges') = 'array'
+      then p_result -> 'relatedChanges'
+      else '[]'::jsonb end
+  ) related;
+\$\$;
+revoke all on function public.local_entity_quoted_sequences(jsonb) from $supabaseApiRoles;
+
+create or replace function public.local_entity_last_quoted_sequence(
+  p_result jsonb
+) returns bigint
+language sql
+immutable
+set search_path = ''
+as \$\$
+  select pg_catalog.max(quote.sequence)
+  from public.local_entity_quoted_sequences(p_result) quote(sequence);
+\$\$;
+revoke all on function public.local_entity_last_quoted_sequence(jsonb) from $supabaseApiRoles;
+create index if not exists local_entity_operation_receipts_staged_idx
+on public.local_entity_operation_receipts (user_id)
+where public.local_entity_last_quoted_sequence(result) >= $stagedChangeSequenceFloor;
+
+-- Commits this transaction's staged changes up to p_through, or all of them,
+-- and rewrites every receipt quoting them. Returns each staged sequence it
+-- committed or rewrote with its committed one.
+create or replace function public.commit_local_entity_changes(
+  p_through bigint default null
+) returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+declare
+  through bigint := coalesce(p_through, 9223372036854775807);
+  staged bigint[];
+  committed bigint[] := '{}';
+  quoted bigint[];
+  staged_sequence bigint;
+  committed_sequence bigint;
+  sequences jsonb;
+begin
+  select coalesce(pg_catalog.array_agg(changes.sequence order by changes.sequence), '{}')
+  into staged
+  from public.local_entity_changes changes
+  where changes.sequence between $stagedChangeSequenceFloor and through;
+  select coalesce(pg_catalog.array_agg(distinct quote.sequence), '{}')
+  into quoted
+  from public.local_entity_operation_receipts receipt
+  cross join lateral public.local_entity_quoted_sequences(receipt.result)
+    quote(sequence)
+  where public.local_entity_last_quoted_sequence(receipt.result)
+      >= $stagedChangeSequenceFloor
+    and quote.sequence between $stagedChangeSequenceFloor and through;
+  if pg_catalog.cardinality(staged) = 0 and pg_catalog.cardinality(quoted) = 0 then
+    return '{}'::jsonb;
+  end if;
+  perform pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('nodus.local_entity_changes', 0)
+  );
+  foreach staged_sequence in array staged loop
+    update public.local_entity_changes changes
+    set sequence = default
+    where changes.sequence = staged_sequence
+    returning changes.sequence into committed_sequence;
+    committed := committed || committed_sequence;
+  end loop;
+  if pg_catalog.cardinality(staged) = 0 then
+    committed_sequence := pg_catalog.nextval(
+      pg_catalog.pg_get_serial_sequence('public.local_entity_changes', 'sequence')
+    );
+  end if;
+  -- A quoted change superseded within its transaction has no row left, and
+  -- takes the last sequence committed with it.
+  select pg_catalog.jsonb_object_agg(
+    mapping.staged_value::text,
+    mapping.committed_value
+  )
+  into sequences
+  from (
+    select written.staged_value, written.committed_value
+    from rows from (pg_catalog.unnest(staged), pg_catalog.unnest(committed))
+      written(staged_value, committed_value)
+    union
+    select quote.sequence, committed_sequence
+    from pg_catalog.unnest(quoted) quote(sequence)
+    where quote.sequence <> all(staged)
+  ) mapping;
+  if pg_catalog.cardinality(quoted) > 0 then
+    update public.local_entity_operation_receipts receipt
+    set result = public.local_entity_committed_result(receipt.result, sequences)
+    where public.local_entity_last_quoted_sequence(receipt.result)
+        >= $stagedChangeSequenceFloor
+      and exists (
+        select 1
+        from public.local_entity_quoted_sequences(receipt.result) quote(sequence)
+        where quote.sequence between $stagedChangeSequenceFloor and through
+      );
+  end if;
+  return sequences;
+end;
+\$\$;
+revoke all on function public.commit_local_entity_changes(bigint) from $supabaseApiRoles;
+
+-- Fires after every trigger that addresses the row, so it commits only the
+-- rows written up to this one: under immediate constraints the rows a
+-- statement wrote after it are still to be addressed.
+create or replace function public.commit_local_entity_changes_at_commit()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+begin
+  perform public.commit_local_entity_changes(new.sequence);
+  return null;
+end;
+\$\$;
+revoke all on function public.commit_local_entity_changes_at_commit() from $supabaseApiRoles;
+drop trigger if exists local_entity_changes_commit on public.local_entity_changes;
+create constraint trigger local_entity_changes_commit
+after insert on public.local_entity_changes
+deferrable initially deferred
+for each row execute function public.commit_local_entity_changes_at_commit();
+
+create or replace function public.settle_local_entity_push(p_results jsonb)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+declare
+  sequences jsonb;
+begin
+  if pg_catalog.current_setting('nodus.change_sequences', true) = 'at_commit' then
+    return p_results;
+  end if;
+  sequences := public.commit_local_entity_changes();
+  if sequences = '{}'::jsonb then
+    return p_results;
+  end if;
+  return (
+    select coalesce(pg_catalog.jsonb_agg(
+      public.local_entity_committed_result(result.value, sequences)
+      order by result.ordinality
+    ), '[]'::jsonb)
+    from pg_catalog.jsonb_array_elements(p_results) with ordinality result
+  );
+end;
+\$\$;
+revoke all on function public.settle_local_entity_push(jsonb) from $supabaseApiRoles;
+''';
 
 /// Wakes each recipient's devices once per transaction through a private
 /// Realtime Broadcast on `nodus:<user id>`, which the

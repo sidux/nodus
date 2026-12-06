@@ -12,6 +12,7 @@ import 'model.dart';
 import 'sql_emitter.dart'
     show
         activeReferrerExistsSql,
+        deferChangeSequencesSql,
         activeReferrerSelectSql,
         principalByIdExpression;
 
@@ -1986,6 +1987,7 @@ ${_pushSql(request, operation: 'create', entityId: "request_patch ->> 'id'", pat
     return '''  declare
     record_patch jsonb := jsonb_build_object(${patch.join(', ')});
   begin
+    $deferChangeSequencesSql
     perform public.push_${record.tableName}_operations(jsonb_build_array(jsonb_build_object(
       'operationId', gen_random_uuid(),
       'operation', 'create',
@@ -2169,7 +2171,8 @@ String _pushSql(
   final orderedCreate = ordered == null
       ? ''
       : ",\n$indent    'orderedCreate', jsonb_build_object('placement', '$ordered', 'scopeBaseVersion', 0)";
-  return '''${indent}perform public.push_${entity.tableName}_operations(jsonb_build_array(jsonb_build_object(
+  return '''$indent$deferChangeSequencesSql
+${indent}perform public.push_${entity.tableName}_operations(jsonb_build_array(jsonb_build_object(
 $indent    'operationId', $operationId,
 $indent    'operation', '$operation',
 $indent    'entityType', '${entity.className}',
