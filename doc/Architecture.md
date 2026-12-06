@@ -2723,8 +2723,16 @@ target adapter signal, foreground, reconnect, or periodic recovery
 This flow applies only to replicated and imported entities. Realtime is a
 latency hint, not the correctness mechanism. Signals may be
 duplicated, delayed, or lost. An ordered durable change log and cursor provide
-recovery. Writers append to the log one transaction at a time, so no sequence
+recovery. Writers commit to the log one transaction at a time, so no sequence
 commits after a later one and a cursor never passes a change it has not read.
+Only that commit section is serialized: a writer appends with staged
+sequences that no other transaction can see, and does the rest of its work
+concurrently. In its commit section it takes the change-log lock, which it
+holds until commit, and gives its staged changes committed sequences in the
+order it wrote them, together with their addressing and the receipts that
+quote them. A push enters its commit section as it answers, so the sequences
+it returns are committed; a push nested in another server function, and every
+other writer, enters it at commit. Pulls read committed sequences only.
 A pull already reading the server does not satisfy a signal that arrives
 meanwhile; the signal requests another pull. Every pull-capable target lane owns an independent durable cursor,
 retry state, signal subscription, and diagnostics. Resources are shared per

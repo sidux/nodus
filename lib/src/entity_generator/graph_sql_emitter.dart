@@ -44,19 +44,23 @@ String emitEntityGraphSupabaseSql(EntityGraphSpec graph) {
       .map((entity) => _changeRecipientsCase(graph, entity))
       .join('\n');
   final recipientsFunction = '${graphName}_change_recipients';
+  // Only committed sequences: a change this transaction staged has none yet.
   final addressedChanges = broadcastTypes.isEmpty
       ? 'select recipient.sequence from public.local_entity_change_recipients '
             'recipient where recipient.user_id = auth.uid() '
-            'and recipient.sequence > p_after_sequence'
+            'and recipient.sequence > p_after_sequence '
+            'and recipient.sequence < $stagedChangeSequenceFloor'
       : 'select recipient.sequence from public.local_entity_change_recipients '
             'recipient where recipient.user_id = auth.uid() '
-            'and recipient.sequence > p_after_sequence\n'
+            'and recipient.sequence > p_after_sequence '
+            'and recipient.sequence < $stagedChangeSequenceFloor\n'
             '      union\n'
             '      select broadcast.sequence from public.local_entity_changes '
             'broadcast where broadcast.entity_type in '
             '(${broadcastTypes.join(', ')}) '
             'and broadcast.audience_user_id is null '
-            'and broadcast.sequence > p_after_sequence';
+            'and broadcast.sequence > p_after_sequence '
+            'and broadcast.sequence < $stagedChangeSequenceFloor';
 
   final entitiesSql = <String>[];
   final hasOrderedEntity = graph.entities.any(
@@ -213,7 +217,8 @@ begin
   else
     select coalesce(max(changes.sequence), p_after_sequence)
       into next_cursor
-    from public.local_entity_changes changes;
+    from public.local_entity_changes changes
+    where changes.sequence < $stagedChangeSequenceFloor;
   end if;
   return jsonb_build_object(
     'changes', page,
