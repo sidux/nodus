@@ -432,10 +432,36 @@ final class EntitySpec {
   ];
 
   /// Indexes for the multi-tenant PostgreSQL projection.
-  List<IndexSpec> get postgresIndexes => [
-    ?_orderIndex(includeAccountOwnerScope: true),
-    ..._declaredIndexes(includeAccountOwnerScope: true),
-  ];
+  List<IndexSpec> get postgresIndexes {
+    final indexes = [
+      ?_orderIndex(includeAccountOwnerScope: true),
+      ..._declaredIndexes(includeAccountOwnerScope: true),
+    ];
+    return [...indexes, ..._foreignKeyIndexes(indexes)];
+  }
+
+  /// A plain index for every foreign-key column no other index leads with
+  /// unconditionally, so deleting a referenced row, such as a goal or a whole
+  /// account, finds the rows its cascade reaches without scanning the table.
+  List<IndexSpec> _foreignKeyIndexes(List<IndexSpec> indexes) {
+    final foreignKeys = [
+      if (!ownerField.isId) ownerField,
+      for (final field in fields)
+        if (field != ownerField &&
+            (field.reference != null || field.isParticipant))
+          field,
+    ];
+    bool leads(IndexSpec index, FieldSpec field) =>
+        index.fieldNames.first == field.name &&
+        !index.unordered &&
+        !index.activeOnly &&
+        index.condition == null;
+    return [
+      for (final field in foreignKeys)
+        if (!indexes.any((index) => leads(index, field)))
+          IndexSpec(fieldNames: [field.name], unique: false),
+    ];
+  }
 
   List<String> indexColumns(IndexSpec index) => [
     for (final name in index.fieldNames)

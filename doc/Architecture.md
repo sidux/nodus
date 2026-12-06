@@ -901,8 +901,10 @@ Capability visibility conventions are:
   participant reference, the four-state status contract, transition actions,
   self-membership inequality, unique-pair reuse, and `inviteOrReuse`. `Status`
   remains a domain enum but MUST define exactly `pending`, `accepted`,
-  `declined`, and `revoked`. A target that distinguishes read-only members
-  names a non-null, defaulted membership bool through
+  `declined`, and `revoked`. Only the participant accepts, and only a
+  `pending` invitation: a participant who declined, or left after accepting,
+  comes back through the owner's new invitation. A target that distinguishes
+  read-only members names a non-null, defaulted membership bool through
   `CollaborationAccess.workflow(editPermissionField: ...)`; only the owner may
   update it. Every accepted member then keeps read access to the target and its
   reference-derived graph, while collaborator mutations, reference-derived
@@ -2848,7 +2850,9 @@ because a projection destination rejected it.
 For a schema-capable SQL target such as Supabase, the target-specific descriptor
 group deterministically emits entity-owned remote schema:
 
-- tables, columns, SQL types, defaults, checks, indexes, and foreign keys;
+- tables, columns, SQL types, defaults, checks, indexes, and foreign keys,
+  every foreign-key column leading an unconditional index so a cascading
+  delete of its target, such as an account's, never scans the table;
 - synchronization metadata and ordered change capture;
 - mode-required idempotent push and ordered pull functions;
 - a server-only principal retirement function run before an identity is

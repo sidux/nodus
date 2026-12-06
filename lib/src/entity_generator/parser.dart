@@ -6601,11 +6601,8 @@ const _workflowMembershipTransitions = [
     to: 'declined',
     principals: [RlsPrincipal.participant],
   ),
-  ValueTransitionSpec(
-    from: 'declined',
-    to: 'accepted',
-    principals: [RlsPrincipal.participant],
-  ),
+  // A participant who declined, or left after accepting, comes back only
+  // through the owner's new invitation.
   ValueTransitionSpec(
     from: 'pending',
     to: 'revoked',
