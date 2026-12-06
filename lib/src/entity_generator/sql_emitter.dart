@@ -1318,7 +1318,7 @@ String _pushOperationRoutingSql(
         raise exception 'Create access denied' using errcode = '42501';
       end if;
 ${!spec.hasOwnershipReference && activitySource == null ? "      if (current_operation -> 'patch' ->> '${spec.ownerField.name}')::uuid\n          <> auth.uid() then\n        raise exception 'Owner must match authenticated user' using errcode = '42501';\n      end if;" : ''}
-${[_initialStateValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _actionInitialStateValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _foreignInitialValueValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _referenceValidation(spec, "current_operation -> 'patch'", indent: '      '), _workflowMembershipCreateValidationSql(spec, "current_operation -> 'patch'", indent: '      ')].where((section) => section.isNotEmpty).join('\n')}
+${[_initialStateValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _actionInitialStateValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _foreignInitialValueValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _referenceValidation(spec, "current_operation -> 'patch'", rowOwnerExpression: "(current_operation -> 'patch' ->> '${spec.ownerField.name}')::uuid", indent: '      '), _workflowMembershipCreateValidationSql(spec, "current_operation -> 'patch'", indent: '      ')].where((section) => section.isNotEmpty).join('\n')}
 ${_convergentCreateSql(spec, '''${createOrderScopeLock.isEmpty ? '' : '$createOrderScopeLock\n'}${createOrderedIntent.isEmpty ? '' : '$createOrderedIntent\n'}      insert into public.${spec.tableName} ($createColumns)
       values ($createValues) returning * into canonical;${createOrderScopeAdvance.isEmpty ? '' : '\n$createOrderScopeAdvance'}''')}''',
     ));
@@ -2152,6 +2152,10 @@ end if;''';
   final referenceValidation = _referenceValidation(
     spec,
     "current_operation -> 'patch' -> 'targetScope'",
+    rowOwnerExpression: _currentRowOwnerExpression(
+      spec,
+      "(current_operation ->> 'entityId')::uuid",
+    ),
     indent: '',
   );
   final maximum = GeneratedOrderRanks.upperBoundaryValue;
@@ -3032,7 +3036,14 @@ void _emitEntityFunctions(
         ..writeln(updateAuthorizationSql)
         ..writeln(deleteAuthorizationSql)
         ..writeln(_patchKeyValidation(spec, mutable, commandFields))
-        ..writeln(_referenceValidation(spec, 'p_patch', indent: '  '))
+        ..writeln(
+          _referenceValidation(
+            spec,
+            'p_patch',
+            rowOwnerExpression: _currentRowOwnerExpression(spec, 'p_id'),
+            indent: '  ',
+          ),
+        )
         ..writeln(
           '  select * into current_row from public.${spec.tableName} '
           'where ${spec.idField.columnName} = p_id for update;',
@@ -3795,9 +3806,19 @@ void _emitProtocolUpcaster(StringBuffer buffer, EntitySpec spec) {
     ..writeln('\$\$;');
 }
 
+String _currentRowOwnerExpression(EntitySpec spec, String idExpression) =>
+    '(select current_owner.${spec.ownerField.columnName} '
+    'from public.${spec.tableName} current_owner '
+    'where current_owner.${spec.idField.columnName} = $idExpression)';
+
+/// [rowOwnerExpression] is the owner of the row being written. A reference
+/// that is an access target shares its row with the readers of this row, so
+/// only the target's owner, or a writer keeping the target with the row's
+/// owner, may name it: reading a row never grants sharing it onward.
 String _referenceValidation(
   EntitySpec spec,
   String patchExpression, {
+  required String rowOwnerExpression,
   required String indent,
 }) {
   final lines = <String>[];
@@ -3813,7 +3834,7 @@ String _referenceValidation(
     final principals = requiresOwnerReference
         ? const [RlsPrincipal.owner]
         : reference.targetSelectPrincipals;
-    final allowed = requiresOwnerReference
+    final readable = requiresOwnerReference
         ? principals
               .map(
                 (principal) =>
@@ -3821,6 +3842,19 @@ String _referenceValidation(
               )
               .join(' or ')
         : _targetReadableByIdExpression(reference, id);
+    final sharesTarget =
+        field.isAccessTarget &&
+        !requiresOwnerReference &&
+        !field.isOwnerReference &&
+        field.accessTargetThroughColumnName == null;
+    final allowed = sharesTarget
+        ? '($readable) and ('
+              '${_targetPrincipalByIdExpression(reference, RlsPrincipal.owner, id)} '
+              'or (select target.${reference.targetOwnerColumnName} '
+              'from public.${reference.targetTableName} target '
+              'where target.${EntityConventions.idColumnName} = $id) '
+              '= $rowOwnerExpression)'
+        : readable;
     lines
       ..add(
         "$indent"

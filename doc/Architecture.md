@@ -1662,6 +1662,14 @@ access, active-link reuse, dependency ordering, and atomic persistence without
 N+1 reads. Handwritten link repositories and duplicated ID collections are
 forbidden.
 
+A row whose `@AccessTarget` reference is not its owner reference shares the
+target with the row's readers, so reading the target never suffices to name
+it: the generated push accepts the reference only when the caller owns the
+target or the target belongs to the row's owner. A collaborator therefore adds
+their own work to a shared goal, or moves the owner's work between the owner's
+goals, but never links the owner's work under a goal of their own, where it
+would gain editors the owner did not choose and outlive their access.
+
 Composition is a first-class aggregate relationship, not a specially named
 ordinary reference. For:
 
