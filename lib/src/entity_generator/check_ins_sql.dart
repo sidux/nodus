@@ -5,6 +5,7 @@ import 'package:source_gen/source_gen.dart';
 
 import 'check_ins.dart';
 import 'model.dart';
+import 'sql_emitter.dart' show deferChangeSequencesSql;
 
 /// SQL for every declared check-in log: the part-of-day function of each
 /// part enum and the check-in and undo functions, applied through the
@@ -492,7 +493,8 @@ String _push(
   String base = '0',
   String indent = '  ',
 }) =>
-    '''${indent}perform public.push_${entity.tableName}_operations(jsonb_build_array(jsonb_build_object(
+    '''$indent$deferChangeSequencesSql
+${indent}perform public.push_${entity.tableName}_operations(jsonb_build_array(jsonb_build_object(
 $indent  'operationId', gen_random_uuid(),
 $indent  'operation', '$operation',
 $indent  'entityType', '${entity.className}',

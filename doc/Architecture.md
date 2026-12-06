@@ -901,8 +901,10 @@ Capability visibility conventions are:
   participant reference, the four-state status contract, transition actions,
   self-membership inequality, unique-pair reuse, and `inviteOrReuse`. `Status`
   remains a domain enum but MUST define exactly `pending`, `accepted`,
-  `declined`, and `revoked`. A target that distinguishes read-only members
-  names a non-null, defaulted membership bool through
+  `declined`, and `revoked`. Only the participant accepts, and only a
+  `pending` invitation: a participant who declined, or left after accepting,
+  comes back through the owner's new invitation. A target that distinguishes
+  read-only members names a non-null, defaulted membership bool through
   `CollaborationAccess.workflow(editPermissionField: ...)`; only the owner may
   update it. Every accepted member then keeps read access to the target and its
   reference-derived graph, while collaborator mutations, reference-derived
@@ -1649,7 +1651,8 @@ collaborator of a row then collaborates on every descendant with the edit
 permission held on that ancestor, and the most permissive of direct and
 inherited membership applies. Other readable states, such as a pending
 invitation, reveal only the row they name. The same lineage helper resolves
-membership in every collaborator check, audience, and publication; a change
+membership in every collaborator check, audience, and publication, and its
+depth-capped downward counterpart in the access sets of select policies; a change
 of membership publishes the whole subtree to that member, and moving a
 subtree publishes it to the collaborators of its old and new ancestors.
 Feature code MUST NOT reconstruct descendants from a bounded
@@ -1659,6 +1662,14 @@ Relationship mutation MUST enforce source and target existence, ownership or
 access, active-link reuse, dependency ordering, and atomic persistence without
 N+1 reads. Handwritten link repositories and duplicated ID collections are
 forbidden.
+
+A row whose `@AccessTarget` reference is not its owner reference shares the
+target with the row's readers, so reading the target never suffices to name
+it: the generated push accepts the reference only when the caller owns the
+target or the target belongs to the row's owner. A collaborator therefore adds
+their own work to a shared goal, or moves the owner's work between the owner's
+goals, but never links the owner's work under a goal of their own, where it
+would gain editors the owner did not choose and outlive their access.
 
 Composition is a first-class aggregate relationship, not a specially named
 ordinary reference. For:
@@ -2712,8 +2723,16 @@ target adapter signal, foreground, reconnect, or periodic recovery
 This flow applies only to replicated and imported entities. Realtime is a
 latency hint, not the correctness mechanism. Signals may be
 duplicated, delayed, or lost. An ordered durable change log and cursor provide
-recovery. Writers append to the log one transaction at a time, so no sequence
+recovery. Writers commit to the log one transaction at a time, so no sequence
 commits after a later one and a cursor never passes a change it has not read.
+Only that commit section is serialized: a writer appends with staged
+sequences that no other transaction can see, and does the rest of its work
+concurrently. In its commit section it takes the change-log lock, which it
+holds until commit, and gives its staged changes committed sequences in the
+order it wrote them, together with their addressing and the receipts that
+quote them. A push enters its commit section as it answers, so the sequences
+it returns are committed; a push nested in another server function, and every
+other writer, enters it at commit. Pulls read committed sequences only.
 A pull already reading the server does not satisfy a signal that arrives
 meanwhile; the signal requests another pull. Every pull-capable target lane owns an independent durable cursor,
 retry state, signal subscription, and diagnostics. Resources are shared per
@@ -2848,7 +2867,9 @@ because a projection destination rejected it.
 For a schema-capable SQL target such as Supabase, the target-specific descriptor
 group deterministically emits entity-owned remote schema:
 
-- tables, columns, SQL types, defaults, checks, indexes, and foreign keys;
+- tables, columns, SQL types, defaults, checks, indexes, and foreign keys,
+  every foreign-key column leading an unconditional index so a cascading
+  delete of its target, such as an account's, never scans the table;
 - synchronization metadata and ordered change capture;
 - mode-required idempotent push and ordered pull functions;
 - a server-only principal retirement function run before an identity is
@@ -2890,6 +2911,24 @@ Every generated table in an exposed SQL schema enables row-level security,
 including internal change logs, receipts, and ordering metadata. Revoking API
 role privileges remains required but is not a substitute for RLS defense in
 depth.
+
+An entity table has at most one generated permissive policy per command. Its
+grants are the arms of one disjunction ordered by cost: column comparisons such
+as ownership first, then membership lookups, then relationship paths. Separate
+permissive policies would let the database evaluate an expensive relationship
+path on every row before the owner comparison that already grants it. Generated
+access publishers, which run while the change log is held, use generic plans so
+a connection does not replan their readability query on its first calls.
+
+A select policy probes membership and relationship access as sets rather than
+walking memberships, lineages, and links upward from every row it filters.
+Generated set-returning functions start from the caller's own memberships and
+readable rows, walk down through inherited descendants and every relationship
+path, and return the identities they reach; the policy tests the row's identity
+against that set, which the database evaluates once per statement. Each set
+covers exactly the paths of the per-row predicate it stands for, which remains
+the authority for write policies and single-row checks in generated functions,
+since those name one row.
 
 Migration acceptance verifies effective privileges with ordinary database
 roles after replay; reviewing declarative `GRANT`/`REVOKE` text alone is not

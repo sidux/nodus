@@ -44,19 +44,23 @@ String emitEntityGraphSupabaseSql(EntityGraphSpec graph) {
       .map((entity) => _changeRecipientsCase(graph, entity))
       .join('\n');
   final recipientsFunction = '${graphName}_change_recipients';
+  // Only committed sequences: a change this transaction staged has none yet.
   final addressedChanges = broadcastTypes.isEmpty
       ? 'select recipient.sequence from public.local_entity_change_recipients '
             'recipient where recipient.user_id = auth.uid() '
-            'and recipient.sequence > p_after_sequence'
+            'and recipient.sequence > p_after_sequence '
+            'and recipient.sequence < $stagedChangeSequenceFloor'
       : 'select recipient.sequence from public.local_entity_change_recipients '
             'recipient where recipient.user_id = auth.uid() '
-            'and recipient.sequence > p_after_sequence\n'
+            'and recipient.sequence > p_after_sequence '
+            'and recipient.sequence < $stagedChangeSequenceFloor\n'
             '      union\n'
             '      select broadcast.sequence from public.local_entity_changes '
             'broadcast where broadcast.entity_type in '
             '(${broadcastTypes.join(', ')}) '
             'and broadcast.audience_user_id is null '
-            'and broadcast.sequence > p_after_sequence';
+            'and broadcast.sequence > p_after_sequence '
+            'and broadcast.sequence < $stagedChangeSequenceFloor';
 
   final entitiesSql = <String>[];
   final hasOrderedEntity = graph.entities.any(
@@ -213,7 +217,8 @@ begin
   else
     select coalesce(max(changes.sequence), p_after_sequence)
       into next_cursor
-    from public.local_entity_changes changes;
+    from public.local_entity_changes changes
+    where changes.sequence < $stagedChangeSequenceFloor;
   end if;
   return jsonb_build_object(
     'changes', page,
@@ -952,8 +957,10 @@ for each row execute function public.cleanup_$base();''',
 String _emitRelationshipAccessSql(EntityGraphSpec graph) {
   final sections = <String>[
     for (final entity in graph.entities)
-      if (entity.lineageParentField case final parent?)
+      if (entity.lineageParentField case final parent?) ...[
         _lineageSql(entity, parent),
+        _subtreeSql(entity, parent),
+      ],
   ];
   for (final target in graph.entities.where(
     (entity) => entity.relationshipAccessOperations.isNotEmpty,
@@ -980,6 +987,29 @@ revoke all on function public.is_${target.tableName}_relationship_${operation.na
 grant execute on function public.is_${target.tableName}_relationship_${operation.name}(uuid) to authenticated;''',
       );
     }
+    if (target.relationshipAccessOperations.contains(RlsOperation.select)) {
+      final function = relationshipSelectIdsFunction(target.tableName);
+      final queries = _relationshipIdQueries(
+        graph,
+        target,
+        operation: RlsOperation.select,
+        aliasPrefix: 'access',
+      );
+      sections.add(
+        '''-- Relationship-derived select access for ${target.className} as one set,
+-- which the select policy probes once per statement instead of walking every
+-- row's relationships.
+
+create or replace function public.$function()
+returns setof uuid language sql stable security definer
+set search_path = '' as \$\$
+  ${queries.join('\n  union\n  ')};
+\$\$;
+
+revoke all on function public.$function() from $supabaseApiRoles;
+grant execute on function public.$function() to authenticated;''',
+      );
+    }
     final readable = _readableByUserExpression(
       graph,
       target,
@@ -1000,6 +1030,9 @@ grant execute on function public.is_${target.tableName}_relationship_${operation
             '  from public.${target.tableName} child\n'
             '  where child.${parent.columnName} = p_target_id;\n',
     };
+    // Publishers plan a large readability query on every call; a generic plan
+    // spares the replanning Postgres does for each connection's first calls,
+    // while the change log is locked.
     final publishFunction = 'publish_${target.tableName}_relationship_access';
     sections.add(
       '''-- Ordered snapshots and revocations for relationship-derived ${target.className} access.
@@ -1011,6 +1044,7 @@ create or replace function public.$publishFunction(
 language plpgsql
 security definer
 set search_path = ''
+set plan_cache_mode = force_generic_plan
 as \$\$
 declare
   target_row public.${target.tableName};
@@ -1838,6 +1872,455 @@ String _relationshipAccessByUserExpression(
   return paths.join(' or ');
 }
 
+/// The caller's identity, evaluated once per statement in set queries.
+const _setUser = '(select auth.uid())';
+
+/// Queries selecting the ids of [target] rows the caller reaches through
+/// relationships: the set form of [_relationshipAccessByUserExpression], with
+/// the same paths and conditions. Instead of walking up from one row, each
+/// path walks down from the caller's own rows and memberships, so a row
+/// policy evaluates it once per statement instead of once per row.
+List<String> _relationshipIdQueries(
+  EntityGraphSpec graph,
+  EntitySpec target, {
+  required RlsOperation operation,
+  required String aliasPrefix,
+  bool write = false,
+}) {
+  final writes = write || operation != RlsOperation.select;
+  final queries = <String>[];
+  var index = 0;
+  for (final relationship in graph.entities) {
+    for (final field in relationship.accessTargetFields) {
+      for (final destination in _accessTargetDestinations(graph, field)) {
+        if (destination.target.className != target.className ||
+            !destination.operations.contains(operation)) {
+          continue;
+        }
+        final alias = _sqlAlias('${aliasPrefix}_path_${index++}');
+        final active = _relationshipActivePredicates(
+          relationship,
+          field,
+          rowAlias: alias,
+        );
+        final (from, targetId) = destination.throughBridge
+            ? _bridgedTargetId(
+                graph,
+                field,
+                field.accessTargetThroughColumnName!,
+                rowAlias: alias,
+                tableName: relationship.tableName,
+              )
+            : (
+                'public.${relationship.tableName} $alias',
+                '$alias.${field.columnName}',
+              );
+        final roots = [
+          for (final source in _relationshipAudienceIdPredicates(
+            graph,
+            relationship,
+            rowAlias: alias,
+            aliasPrefix: alias,
+            write: writes,
+          ))
+            'select $targetId from $from where '
+                '${[...active, '$targetId is not null', source].join(' and ')}',
+        ];
+        // A relationship to an ancestor reaches every row that inherits its
+        // access, as the per-row predicate does through the lineage.
+        if (destination.target.accessInheritingParentField != null) {
+          queries.add(
+            'select public.${_subtreeFunction(destination.target)}('
+            'array(${roots.join(' union ')}))',
+          );
+        } else {
+          queries.addAll(roots);
+        }
+      }
+    }
+  }
+  if (operation == RlsOperation.select) {
+    for (final field in target.relationshipEditorAccessFields) {
+      final referenced = _entityNamed(
+        graph,
+        field.relationshipEditorTargetClassName!,
+      );
+      final alias = _sqlAlias('${aliasPrefix}_path_${index++}');
+      final (
+        from,
+        targetId,
+      ) = switch (field.relationshipEditorThroughColumnName) {
+        null => (
+          'public.${target.tableName} $alias',
+          '$alias.${field.columnName}',
+        ),
+        final through => _bridgedTargetId(
+          graph,
+          field,
+          through,
+          rowAlias: alias,
+          tableName: target.tableName,
+        ),
+      };
+      final ownerAlias = _sqlAlias('${alias}_owner');
+      final editors = [
+        if (field.relationshipEditorIncludesOwner)
+          'select $ownerAlias.${referenced.idField.columnName} from '
+              'public.${referenced.tableName} $ownerAlias where '
+              '$ownerAlias.${referenced.ownerField.columnName} = $_setUser',
+        ..._relationshipIdQueries(
+          graph,
+          referenced,
+          operation: RlsOperation.update,
+          aliasPrefix: _sqlAlias('${alias}_editor'),
+        ),
+      ];
+      queries.add(
+        'select $alias.${target.idField.columnName} from $from '
+        'where $alias.${field.columnName} is not null and '
+        '$targetId in (${editors.join(' union ')})',
+      );
+    }
+  }
+  if (queries.isEmpty) {
+    throw StateError(
+      'Missing relationship access path for ${target.className} '
+      '${operation.name}.',
+    );
+  }
+  return queries;
+}
+
+/// The rows of [tableName] joined to the bridge row [field] references, and
+/// the bridge's [through] column naming the entity they reach.
+(String, String) _bridgedTargetId(
+  EntityGraphSpec graph,
+  FieldSpec field,
+  String through, {
+  required String rowAlias,
+  required String tableName,
+}) {
+  final bridge = _entityNamed(graph, field.reference!.targetClassName);
+  final bridgeAlias = _sqlAlias('${rowAlias}_bridge');
+  return (
+    'public.$tableName $rowAlias join public.${bridge.tableName} $bridgeAlias '
+        'on $bridgeAlias.${bridge.idField.columnName} = '
+        '$rowAlias.${field.columnName}',
+    '$bridgeAlias.$through',
+  );
+}
+
+/// The alternative conditions under which the caller reaches the access
+/// targets of a [relationship] row: the set form of
+/// [_relationshipAudienceByUserExpression], one condition per alternative so
+/// each becomes its own indexable branch.
+List<String> _relationshipAudienceIdPredicates(
+  EntityGraphSpec graph,
+  EntitySpec relationship, {
+  required String rowAlias,
+  required String aliasPrefix,
+  bool write = false,
+}) {
+  final predicates = <String>{
+    for (final participant in relationship.participantFields)
+      '$rowAlias.${participant.columnName} = $_setUser',
+  };
+  if (relationship.accessTargetFields.any((field) => field.isComposition)) {
+    predicates.add(
+      _idInQueries(
+        '$rowAlias.${relationship.idField.columnName}',
+        _readableIdQueries(
+          graph,
+          relationship,
+          aliasPrefix: _sqlAlias('${aliasPrefix}_readable'),
+          includeReadableStates: !write,
+          write: write,
+        ),
+      ),
+    );
+  }
+  if (relationship.accessReferenceFields.isNotEmpty) {
+    predicates.add(
+      _referencesIdPredicate(
+        graph,
+        relationship,
+        rowAlias: rowAlias,
+        aliasPrefix: aliasPrefix,
+        write: write,
+        asTargetAudience: true,
+      ),
+    );
+  }
+  if (predicates.isEmpty) {
+    throw StateError(
+      '${relationship.className} has no finite access-target audience.',
+    );
+  }
+  return predicates.toList();
+}
+
+/// [idExpression] is one of the ids [queries] select; false when they select
+/// none.
+String _idInQueries(String idExpression, List<String> queries) =>
+    queries.isEmpty ? 'false' : '$idExpression in (${queries.join(' union ')})';
+
+/// Queries selecting the ids of [entity] rows the caller reads through its
+/// select grants: the set form of [_readableByUserExpression].
+List<String> _readableIdQueries(
+  EntityGraphSpec graph,
+  EntitySpec entity, {
+  required String aliasPrefix,
+  bool includeReadableStates = false,
+  bool write = false,
+}) {
+  final queries = <String>[];
+  for (final principal
+      in entity.security.grants
+          .where((grant) => grant.operation == RlsOperation.select)
+          .map((grant) => grant.principal)
+          .toSet()) {
+    queries.addAll(
+      _principalIdQueries(
+        graph,
+        entity,
+        principal,
+        aliasPrefix: _sqlAlias('${aliasPrefix}_${principal.name}'),
+        includeReadableStates: includeReadableStates,
+        write: write,
+      ),
+    );
+  }
+  final relationshipOperation = write
+      ? RlsOperation.update
+      : RlsOperation.select;
+  if (entity.relationshipAccessOperations.contains(relationshipOperation)) {
+    queries.addAll(
+      _relationshipIdQueries(
+        graph,
+        entity,
+        operation: relationshipOperation,
+        aliasPrefix: _sqlAlias(
+          '${aliasPrefix}_${entity.tableName}_relationship_'
+          '${relationshipOperation.name}',
+        ),
+        write: write,
+      ),
+    );
+  }
+  if (write && entity.relationshipEditorAccessFields.isNotEmpty) {
+    queries.addAll(
+      _relationshipIdQueries(
+        graph,
+        entity,
+        operation: RlsOperation.select,
+        aliasPrefix: _sqlAlias(
+          '${aliasPrefix}_${entity.tableName}_relationship_editor',
+        ),
+      ),
+    );
+  }
+  return queries;
+}
+
+/// The set form of [_ownReadersByUserExpression].
+List<String> _ownReaderIdQueries(
+  EntityGraphSpec graph,
+  EntitySpec entity, {
+  required String aliasPrefix,
+}) {
+  const own = {
+    RlsPrincipal.owner,
+    RlsPrincipal.participant,
+    RlsPrincipal.collaborator,
+  };
+  return [
+    for (final principal
+        in entity.security.grants
+            .where(
+              (grant) =>
+                  grant.operation == RlsOperation.select &&
+                  own.contains(grant.principal),
+            )
+            .map((grant) => grant.principal)
+            .toSet())
+      ..._principalIdQueries(
+        graph,
+        entity,
+        principal,
+        aliasPrefix: _sqlAlias('${aliasPrefix}_${principal.name}'),
+      ),
+  ];
+}
+
+/// The set form of [_principalByUserExpression].
+List<String> _principalIdQueries(
+  EntityGraphSpec graph,
+  EntitySpec entity,
+  RlsPrincipal principal, {
+  required String aliasPrefix,
+  bool includeReadableStates = false,
+  bool write = false,
+}) {
+  final id = entity.idField.columnName;
+  final rows = 'public.${entity.tableName} $aliasPrefix';
+  return switch (principal) {
+    RlsPrincipal.owner => [
+      'select $aliasPrefix.$id from $rows where '
+          '$aliasPrefix.${entity.ownerField.columnName} = $_setUser',
+    ],
+    RlsPrincipal.participant => [
+      for (final field in entity.participantFields)
+        'select $aliasPrefix.$id from $rows where '
+            '$aliasPrefix.${field.columnName} = $_setUser',
+    ],
+    RlsPrincipal.collaborator => _collaboratorIdQueries(
+      graph,
+      entity,
+      aliasPrefix: aliasPrefix,
+      includeReadableStates: includeReadableStates,
+      write: write,
+    ),
+    RlsPrincipal.reference => [
+      'select $aliasPrefix.$id from $rows where '
+          '${_referencesIdPredicate(graph, entity, rowAlias: aliasPrefix, aliasPrefix: aliasPrefix, write: write)}',
+    ],
+    RlsPrincipal.relationship => _relationshipIdQueries(
+      graph,
+      entity,
+      operation: RlsOperation.select,
+      aliasPrefix: _sqlAlias(
+        '${aliasPrefix}_${entity.tableName}_relationship_select',
+      ),
+      write: write,
+    ),
+    RlsPrincipal.authenticated => [
+      'select $aliasPrefix.$id from $rows where $_setUser is not null',
+    ],
+  };
+}
+
+/// The set form of [_collaboratorByUserExpression]. Accepted members of a
+/// row whose collaboration descendants inherit reach its whole subtree; any
+/// other readable state reaches only the row it names.
+List<String> _collaboratorIdQueries(
+  EntityGraphSpec graph,
+  EntitySpec entity, {
+  required String aliasPrefix,
+  bool includeReadableStates = false,
+  bool write = false,
+}) {
+  final collaboration = entity.security.collaboration;
+  if (collaboration == null) return const [];
+  final member = _sqlAlias('${aliasPrefix}_member');
+  if (collaboration.isDirect) {
+    return [
+      'select $member.${collaboration.entityForeignKey} from '
+          'public.${collaboration.membershipTable} $member where '
+          '$member.${collaboration.userForeignKey} = $_setUser '
+          'and $member.${collaboration.activeField}',
+    ];
+  }
+  final membership = graph.entities.singleWhere(
+    (candidate) => candidate.tableName == collaboration.membershipTable,
+  );
+  final workflow = membership.workflowMembership!;
+  final deletedAt = membership.fields.singleWhere(
+    (field) => field.name == EntityConventions.deletedAtFieldName,
+  );
+  final status = '$member.${workflow.status.columnName}';
+  final state = _workflowStatePredicate(
+    status,
+    collaboration,
+    includeReadableStates: includeReadableStates && !write,
+  );
+  final memberships =
+      'select $member.${workflow.targetReference.columnName} from '
+      'public.${membership.tableName} $member where '
+      '$member.${workflow.participant.columnName} = $_setUser and '
+      '${write && collaboration.separatesEditors ? '$member.${collaboration.editPermissionField} and ' : ''}'
+      '$member.${deletedAt.columnName} is null and ';
+  if (entity.collaborationInheritingParentField == null) {
+    return ['$memberships$state'];
+  }
+  final accepted = _workflowStatePredicate(
+    status,
+    collaboration,
+    includeReadableStates: false,
+  );
+  return [
+    'select public.${_subtreeFunction(entity)}(array($memberships$accepted))',
+    if (state != accepted) '$memberships$state',
+  ];
+}
+
+/// The set form of [_referencesByUserExpression]: a condition on the row
+/// [rowAlias] probing each referenced row in the set of rows the caller reads.
+String _referencesIdPredicate(
+  EntityGraphSpec graph,
+  EntitySpec entity, {
+  required String rowAlias,
+  required String aliasPrefix,
+  bool write = false,
+  bool asTargetAudience = false,
+}) {
+  final linkSource = asTargetAudience ? entity.sameEntityLinkSource : null;
+  final access = entity.accessReferenceGroups
+      .map((group) {
+        final expression = group
+            .map((field) {
+              final target = _entityNamed(
+                graph,
+                field.reference!.targetClassName,
+              );
+              final targetAlias = _sqlAlias(
+                '${aliasPrefix}_${field.columnName}',
+              );
+              final readable = field.name == linkSource?.name
+                  ? _ownReaderIdQueries(graph, target, aliasPrefix: targetAlias)
+                  : _readableIdQueries(
+                      graph,
+                      target,
+                      aliasPrefix: targetAlias,
+                      write: write,
+                    );
+              return _idInQueries('$rowAlias.${field.columnName}', readable);
+            })
+            .join(' or ');
+        return group.length == 1 ? expression : '($expression)';
+      })
+      .join(' and ');
+  final ownership = _ownershipByRowExpression(graph, entity, rowAlias);
+  return ownership == null ? access : '($access) and ($ownership)';
+}
+
+String _subtreeFunction(EntitySpec entity) => '${entity.tableName}_subtree';
+
+/// The rows [p_ids] name and their descendants, the downward counterpart of
+/// [_lineageSql] within the same depth cap: a row is in the subtree of an
+/// ancestor exactly when that ancestor is in its lineage.
+String _subtreeSql(EntitySpec entity, FieldSpec parent) {
+  final id = entity.idField.columnName;
+  return '''-- ${entity.className} rows below the given ones, which share their access.
+
+create or replace function public.${_subtreeFunction(entity)}(p_ids uuid[])
+returns setof uuid language sql stable security definer
+set search_path = '' as \$\$
+  with recursive subtree(id, depth) as (
+    select node.$id, 0
+    from public.${entity.tableName} node
+    where node.$id = any(p_ids)
+    union
+    select child.$id, subtree.depth + 1
+    from public.${entity.tableName} child
+    join subtree on child.${parent.columnName} = subtree.id
+    where subtree.depth < $_maxLineageDepth
+  )
+  select distinct subtree.id from subtree;
+\$\$;
+
+revoke all on function public.${_subtreeFunction(entity)}(uuid[]) from $supabaseApiRoles;''';
+}
+
 String _emitWorkflowCollaborationSql(EntityGraphSpec graph) {
   final sections = <String>[];
   for (final target in graph.entities.where(
@@ -2053,7 +2536,11 @@ set search_path = '' as \$\$
 revoke all on function public.is_${target.tableName}_collaborator(uuid) from $supabaseApiRoles;
 revoke all on function public.is_${target.tableName}_viewer(uuid) from $supabaseApiRoles;
 grant execute on function public.is_${target.tableName}_collaborator(uuid) to authenticated;
-grant execute on function public.is_${target.tableName}_viewer(uuid) to authenticated;$editorSql
+grant execute on function public.is_${target.tableName}_viewer(uuid) to authenticated;
+
+${_membershipIdsSql(graph, target, viewer: false)}
+
+${_membershipIdsSql(graph, target, viewer: true)}$editorSql
 
 $publication''');
       continue;
@@ -2136,11 +2623,40 @@ set search_path = '' as \$\$
 \$\$;
 
 revoke all on function public.is_${target.tableName}_collaborator(uuid) from $supabaseApiRoles;
-grant execute on function public.is_${target.tableName}_collaborator(uuid) to authenticated;$editorSql
+grant execute on function public.is_${target.tableName}_collaborator(uuid) to authenticated;
+
+${_membershipIdsSql(graph, target, viewer: false)}$editorSql
 
 $publication''');
   }
   return sections.join('\n\n');
+}
+
+/// The rows of [target] the caller collaborates on, or with [viewer] reads
+/// as a member in any readable state: the set forms of its collaborator and
+/// viewer predicates, which select policies probe once per statement.
+String _membershipIdsSql(
+  EntityGraphSpec graph,
+  EntitySpec target, {
+  required bool viewer,
+}) {
+  final function = viewer
+      ? viewerIdsFunction(target.tableName)
+      : collaboratorIdsFunction(target.tableName);
+  final queries = _collaboratorIdQueries(
+    graph,
+    target,
+    aliasPrefix: 'membership',
+    includeReadableStates: viewer,
+  );
+  return '''create or replace function public.$function()
+returns setof uuid language sql stable security definer
+set search_path = '' as \$\$
+  ${queries.join('\n  union\n  ')};
+\$\$;
+
+revoke all on function public.$function() from $supabaseApiRoles;
+grant execute on function public.$function() to authenticated;''';
 }
 
 /// Publication for a [target] whose descendants count its accepted
@@ -2366,6 +2882,9 @@ String _emitReferenceAccessPropagationSql(EntityGraphSpec graph) {
       continue;
     }
 
+    // Publishers plan a large readability query on every call; a generic plan
+    // spares the replanning Postgres does for each connection's first calls,
+    // while the change log is locked.
     final functionName = 'publish_${target.tableName}_reference_access';
     final body = StringBuffer();
     for (final (dependent, fields) in dependents) {
@@ -2458,6 +2977,7 @@ create or replace function public.$functionName(
 language plpgsql
 security definer
 set search_path = ''
+set plan_cache_mode = force_generic_plan
 as \$\$
 begin
 $body  return;
@@ -2868,11 +3388,25 @@ String _referencesByUserExpression(
         return group.length == 1 ? expression : '($expression)';
       })
       .join(' and ');
+  final ownership = _ownershipByRowExpression(graph, entity, rowAlias);
+  return ownership == null ? access : '($access) and ($ownership)';
+}
+
+/// The row [rowAlias] of [entity] belongs to the owner of a row it
+/// references for ownership, or null when it references none.
+String? _ownershipByRowExpression(
+  EntityGraphSpec graph,
+  EntitySpec entity,
+  String rowAlias,
+) {
   final ownershipReferences = entity.ownershipReferenceFields;
-  if (ownershipReferences.isEmpty) return access;
+  if (ownershipReferences.isEmpty) return null;
   final ownership = ownershipReferences
       .map((ownershipReference) {
-        final target = byClass[ownershipReference.reference!.targetClassName]!;
+        final target = _entityNamed(
+          graph,
+          ownershipReference.reference!.targetClassName,
+        );
         final reference = ownershipReference.reference!;
         final equality =
             '$rowAlias.${entity.ownerField.columnName} = '
@@ -2886,7 +3420,7 @@ String _referencesByUserExpression(
             : '($equality)';
       })
       .join(' or ');
-  return '($access) and (${ownershipReferences.length == 1 ? ownership : '($ownership)'})';
+  return ownershipReferences.length == 1 ? ownership : '($ownership)';
 }
 
 String _sqlLiteral(String value) => "'${value.replaceAll("'", "''")}'";

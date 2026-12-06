@@ -2,6 +2,7 @@ import 'package:nodus/nodus.dart';
 import 'package:source_gen/source_gen.dart';
 
 import 'model.dart';
+import 'sql_emitter.dart' show deferChangeSequencesSql;
 
 /// An [AnswersSpec] checked against its answer, question, and option
 /// entities.
@@ -361,6 +362,7 @@ String _recordSql(ResolvedAnswers rule) {
   ].join(', ');
   String push(String operation, String entityId, String body, String base) =>
       '''
+    $deferChangeSequencesSql
     perform public.push_${answer.tableName}_operations(jsonb_build_array(jsonb_build_object(
       'operationId', gen_random_uuid(),
       'operation', '$operation',

@@ -7,6 +7,17 @@ import 'model.dart';
 
 const supabaseApiRoles = 'public, anon, authenticated, service_role';
 
+/// Change-log rows below this sequence are committed. A row is written with a
+/// staged sequence at or above it and receives its committed sequence when
+/// its transaction commits, so only the writing transaction ever sees one.
+const stagedChangeSequenceFloor = 4611686018427387904;
+
+/// Precedes a push a function makes on its caller's behalf: the pushes it
+/// nests then commit their sequences with the transaction instead of taking
+/// the change-log lock as each one answers.
+const deferChangeSequencesSql =
+    "perform pg_catalog.set_config('nodus.change_sequences', 'at_commit', true);";
+
 String emitSupabaseSql(
   EntitySpec spec, {
   EntitySpec? activitySource,
@@ -306,7 +317,60 @@ void _emitRelationshipAccessPlaceholders(StringBuffer buffer, EntitySpec spec) {
         'from $supabaseApiRoles;',
       );
   }
+  if (spec.relationshipAccessOperations.contains(RlsOperation.select)) {
+    _emitIdSetPlaceholder(
+      buffer,
+      relationshipSelectIdsFunction(spec.tableName),
+    );
+  }
 }
+
+/// Declares the set-returning [function] empty until the graph defines it,
+/// so the policies of earlier entities can already probe it.
+void _emitIdSetPlaceholder(StringBuffer buffer, String function) {
+  buffer
+    ..writeln()
+    ..writeln('create or replace function public.$function()')
+    ..writeln('returns setof uuid language sql immutable security definer')
+    ..writeln(
+      "set search_path = '' as \$\$ select null::uuid where false; \$\$;",
+    )
+    ..writeln(
+      'revoke all on function public.$function() from $supabaseApiRoles;',
+    );
+}
+
+/// The set-returning function holding the ids of [tableName] rows the caller
+/// reads through relationships.
+String relationshipSelectIdsFunction(String tableName) =>
+    '${tableName}_relationship_select_ids';
+
+/// The set-returning function holding the ids of [tableName] rows the caller
+/// collaborates on as an accepted member.
+String collaboratorIdsFunction(String tableName) =>
+    '${tableName}_collaborator_ids';
+
+/// The set-returning function holding the ids of [tableName] rows the caller
+/// reads as a member in any readable state.
+String viewerIdsFunction(String tableName) => '${tableName}_viewer_ids';
+
+/// Row [idExpression] is in the set [function] returns. A row policy
+/// evaluates the set once per statement, instead of walking memberships,
+/// lineages or relationships for every row it filters.
+String _idSetProbe(String idExpression, String function) =>
+    '$idExpression in (select public.$function())';
+
+/// Relationship access to row [idExpression] of [tableName] for [operation]
+/// in a row policy. A select scans many rows, so it probes the set of rows
+/// the caller reaches; writes name single rows, which the per-row predicate
+/// checks more cheaply.
+String _relationshipPolicyExpression(
+  String tableName,
+  RlsOperation operation,
+  String idExpression,
+) => operation == RlsOperation.select
+    ? _idSetProbe(idExpression, relationshipSelectIdsFunction(tableName))
+    : 'public.is_${tableName}_relationship_${operation.name}($idExpression)';
 
 void _emitCollaborationTable(StringBuffer buffer, EntitySpec spec) {
   final collaboration = spec.security.collaboration;
@@ -360,6 +424,10 @@ void _emitCollaborationTable(StringBuffer buffer, EntitySpec spec) {
           'revoke all on function public.is_${spec.tableName}_viewer(uuid) '
           'from $supabaseApiRoles;',
         );
+      _emitIdSetPlaceholder(buffer, viewerIdsFunction(spec.tableName));
+    }
+    if (collaboration != null) {
+      _emitIdSetPlaceholder(buffer, collaboratorIdsFunction(spec.tableName));
     }
     if (collaboration?.separatesEditors ?? false) {
       buffer
@@ -457,6 +525,27 @@ void _emitCollaborationTable(StringBuffer buffer, EntitySpec spec) {
     ..writeln(
       'grant execute on function public.is_${spec.tableName}_collaborator(uuid) '
       'to authenticated;',
+    )
+    ..writeln(
+      'create or replace function public.'
+      '${collaboratorIdsFunction(spec.tableName)}()',
+    )
+    ..writeln('returns setof uuid language sql stable security definer')
+    ..writeln("set search_path = '' as \$\$")
+    ..writeln(
+      '  select member.${collaboration.entityForeignKey} from '
+      'public.${collaboration.membershipTable} member where '
+      'member.${collaboration.userForeignKey} = (select auth.uid()) and '
+      'member.$activeField;',
+    )
+    ..writeln('\$\$;')
+    ..writeln(
+      'revoke all on function public.'
+      '${collaboratorIdsFunction(spec.tableName)}() from $supabaseApiRoles;',
+    )
+    ..writeln(
+      'grant execute on function public.'
+      '${collaboratorIdsFunction(spec.tableName)}() to authenticated;',
     )
     ..writeln(
       'create policy ${collaboration.membershipTable}_select on '
@@ -609,6 +698,7 @@ void _emitRls(
       activitySource,
       subject,
       operations: const {RlsOperation.select},
+      policy: true,
     );
     final sourceWriteAccess = _activitySourceAccessExpression(
       activitySource,
@@ -638,39 +728,68 @@ void _emitRls(
         '($owner = $sourceOwner) and ($sourceWriteAccess));',
       );
   } else {
+    // One permissive policy per command, its grants in ascending cost.
+    // Postgres evaluates the arms of an OR in order and stops at the first
+    // true one, but combines separate permissive policies in an order of its
+    // own, which ran relationship lookups before the owner comparison on
+    // every row.
+    final grantsByOperation = <RlsOperation, List<RlsPrincipal>>{};
     for (final grant in spec.security.grants.where(
       (grant) => grant.principal != RlsPrincipal.relationship,
     )) {
-      final operation = grant.operation.name;
-      final principal = _principalExpression(
-        spec,
-        grant.principal,
-        operation: grant.operation,
+      grantsByOperation
+          .putIfAbsent(grant.operation, () => [])
+          .add(grant.principal);
+    }
+    for (final operation in spec.relationshipAccessOperations) {
+      if (operation == RlsOperation.insert) {
+        throw StateError('Relationship access cannot grant insert.');
+      }
+      grantsByOperation
+          .putIfAbsent(operation, () => [])
+          .add(RlsPrincipal.relationship);
+    }
+    final ownership = _ownershipReferenceExpression(
+      spec,
+      idFor: (field) => '${spec.tableName}.${field.columnName}',
+      rowOwner: '${spec.tableName}.${spec.ownerField.columnName}',
+    );
+    for (final operation in RlsOperation.values) {
+      final principals = grantsByOperation[operation];
+      if (principals == null) continue;
+      principals.sort(
+        (a, b) => _rlsPrincipalCost(a).compareTo(_rlsPrincipalCost(b)),
       );
-      final ownership = _ownershipReferenceExpression(
-        spec,
-        idFor: (field) => '${spec.tableName}.${field.columnName}',
-        rowOwner: '${spec.tableName}.${spec.ownerField.columnName}',
-      );
-      final grantedExpression = ownership == null
-          ? principal
-          : '($principal) and ($ownership)';
-      final expression = _guardRlsWithReferenceAccess(
-        spec,
-        grant.operation,
-        grantedExpression,
-      );
-      final policyName =
-          '${spec.tableName}_${operation}_${grant.principal.name}';
+      final arms = [
+        for (final principal in principals)
+          _guardRlsWithReferenceAccess(
+            spec,
+            operation,
+            principal == RlsPrincipal.relationship
+                ? _relationshipPolicyExpression(
+                    spec.tableName,
+                    operation,
+                    '${spec.tableName}.${spec.idField.columnName}',
+                  )
+                : ownership == null
+                ? _principalExpression(spec, principal, operation: operation)
+                : '(${_principalExpression(spec, principal, operation: operation)})'
+                      ' and ($ownership)',
+          ),
+      ];
+      final expression = arms.length == 1
+          ? arms.single
+          : arms.map((arm) => '($arm)').join(' or ');
+      final policyName = '${spec.tableName}_${operation.name}';
       buffer
         ..writeln(
           'drop policy if exists $policyName on public.${spec.tableName};',
         )
         ..write(
           'create policy $policyName on public.${spec.tableName} '
-          'for $operation to authenticated',
+          'for ${operation.name} to authenticated',
         );
-      switch (grant.operation) {
+      switch (operation) {
         case RlsOperation.select:
         case RlsOperation.delete:
           buffer.writeln(' using ($expression);');
@@ -679,34 +798,6 @@ void _emitRls(
         case RlsOperation.update:
           buffer.writeln(' using ($expression) with check ($expression);');
       }
-    }
-  }
-  for (final operation in spec.relationshipAccessOperations) {
-    final policyName = '${spec.tableName}_${operation.name}_relationship';
-    final relationshipExpression =
-        'public.is_${spec.tableName}_relationship_${operation.name}('
-        '${spec.tableName}.${spec.idField.columnName})';
-    final expression = _guardRlsWithReferenceAccess(
-      spec,
-      operation,
-      relationshipExpression,
-    );
-    buffer
-      ..writeln(
-        'drop policy if exists $policyName on public.${spec.tableName};',
-      )
-      ..write(
-        'create policy $policyName on public.${spec.tableName} '
-        'for ${operation.name} to authenticated',
-      );
-    switch (operation) {
-      case RlsOperation.select:
-      case RlsOperation.delete:
-        buffer.writeln(' using ($expression);');
-      case RlsOperation.update:
-        buffer.writeln(' using ($expression) with check ($expression);');
-      case RlsOperation.insert:
-        throw StateError('Relationship access cannot grant insert.');
     }
   }
   buffer
@@ -722,26 +813,52 @@ String _activitySourceAccessExpression(
     RlsOperation.select,
     RlsOperation.update,
   },
+  bool policy = false,
 }) {
   final expressions = source.security.grants
       .where((grant) => operations.contains(grant.operation))
       .map(
-        (grant) => principalByIdExpression(
-          source,
-          grant.principal,
-          idExpression,
-          operation: grant.operation,
-        ),
+        (grant) =>
+            policy &&
+                grant.operation == RlsOperation.select &&
+                grant.principal == RlsPrincipal.collaborator
+            ? _idSetProbe(
+                idExpression,
+                collaboratorIdsFunction(source.tableName),
+              )
+            : principalByIdExpression(
+                source,
+                grant.principal,
+                idExpression,
+                operation: grant.operation,
+              ),
       )
       .toSet();
   if (operations.contains(RlsOperation.select) &&
       source.relationshipAccessOperations.contains(RlsOperation.select)) {
     expressions.add(
-      'public.is_${source.tableName}_relationship_select($idExpression)',
+      policy
+          ? _relationshipPolicyExpression(
+              source.tableName,
+              RlsOperation.select,
+              idExpression,
+            )
+          : 'public.is_${source.tableName}_relationship_select($idExpression)',
     );
   }
   return expressions.isEmpty ? 'false' : expressions.join(' or ');
 }
+
+/// Relative cost of a grant's row check: column comparisons first, then
+/// membership lookups, then relationship paths that walk links and lineages.
+int _rlsPrincipalCost(RlsPrincipal principal) => switch (principal) {
+  RlsPrincipal.authenticated => 0,
+  RlsPrincipal.owner => 1,
+  RlsPrincipal.participant => 2,
+  RlsPrincipal.collaborator => 3,
+  RlsPrincipal.reference => 4,
+  RlsPrincipal.relationship => 5,
+};
 
 String _guardRlsWithReferenceAccess(
   EntitySpec spec,
@@ -754,6 +871,7 @@ String _guardRlsWithReferenceAccess(
   final access = _accessReferenceExpression(
     spec,
     idFor: (field) => '${spec.tableName}.${field.columnName}',
+    policy: operation == RlsOperation.select,
   );
   return '($grantedExpression) and ($access)';
 }
@@ -796,10 +914,13 @@ String _principalExpression(
               spec,
               idFor: (field) => '${spec.tableName}.${field.columnName}',
               write: operation != RlsOperation.select,
+              policy: true,
             ),
-    RlsPrincipal.relationship =>
-      'public.is_${spec.tableName}_relationship_${operation.name}('
-          '${spec.tableName}.${spec.idField.columnName})',
+    RlsPrincipal.relationship => _relationshipPolicyExpression(
+      spec.tableName,
+      operation,
+      '${spec.tableName}.${spec.idField.columnName}',
+    ),
   };
 }
 
@@ -812,17 +933,19 @@ String _referenceInsertExpression(
       : _accessReferenceExpression(spec, idFor: idFor, write: true);
   if (spec.participantFields.isEmpty) return access;
   final self = spec.participantFields
-      .map((field) => 'auth.uid() = ${idFor(field)}')
+      .map((field) => '(select auth.uid()) = ${idFor(field)}')
       .join(' or ');
   return '($access) and (${spec.participantFields.length == 1 ? self : '($self)'})';
 }
 
 /// Access derived from referenced targets. A [write] requires edit rights
-/// wherever a target separates editors from read-only collaborators.
+/// wherever a target separates editors from read-only collaborators. A row
+/// [policy] probes relationship reads as a set.
 String _accessReferenceExpression(
   EntitySpec spec, {
   required String Function(FieldSpec field) idFor,
   bool write = false,
+  bool policy = false,
 }) {
   return spec.accessReferenceGroups
       .map((group) {
@@ -835,6 +958,7 @@ String _accessReferenceExpression(
                 id,
                 write: write,
                 actsThrough: true,
+                policy: policy,
               );
               return '($allowed)';
             })
@@ -875,6 +999,7 @@ String _targetReadableByIdExpression(
   String idExpression, {
   bool write = false,
   bool actsThrough = false,
+  bool policy = false,
 }) {
   // Seeing a target through a relationship never grants writing through it;
   // a write needs the relationship's update access.
@@ -890,6 +1015,7 @@ String _targetReadableByIdExpression(
           idExpression,
           operation: relationshipOperation,
           write: write,
+          policy: policy,
         ),
       )
       .toSet();
@@ -903,8 +1029,14 @@ String _targetReadableByIdExpression(
     relationshipOperation,
   )) {
     expressions.add(
-      'public.is_${reference.targetTableName}_relationship_'
-      '${relationshipOperation.name}($idExpression)',
+      policy
+          ? _relationshipPolicyExpression(
+              reference.targetTableName,
+              relationshipOperation,
+              idExpression,
+            )
+          : 'public.is_${reference.targetTableName}_relationship_'
+                '${relationshipOperation.name}($idExpression)',
     );
   }
   // Relationship editors acting for the target's owner write through it.
@@ -947,19 +1079,31 @@ String _targetPrincipalByIdExpression(
   String idExpression, {
   RlsOperation operation = RlsOperation.select,
   bool write = false,
+  bool policy = false,
 }) => switch (principal) {
   RlsPrincipal.owner =>
     'public.is_${reference.targetTableName}_owner($idExpression)',
   RlsPrincipal.participant =>
     'public.is_${reference.targetTableName}_participant($idExpression)',
   RlsPrincipal.collaborator =>
-    '${_collaboratorFunction(reference.targetTableName, reference.targetCollaboration, write: write)}'
-        '($idExpression)',
+    policy && !write && reference.targetCollaboration != null
+        ? _idSetProbe(
+            idExpression,
+            collaboratorIdsFunction(reference.targetTableName),
+          )
+        : '${_collaboratorFunction(reference.targetTableName, reference.targetCollaboration, write: write)}'
+              '($idExpression)',
   RlsPrincipal.reference =>
     'public.is_${reference.targetTableName}_reference($idExpression)',
   RlsPrincipal.relationship =>
-    'public.is_${reference.targetTableName}_relationship_${operation.name}('
-        '$idExpression)',
+    policy
+        ? _relationshipPolicyExpression(
+            reference.targetTableName,
+            operation,
+            idExpression,
+          )
+        : 'public.is_${reference.targetTableName}_relationship_${operation.name}('
+              '$idExpression)',
   RlsPrincipal.authenticated =>
     'exists (select 1 from public.${reference.targetTableName} target '
         'where target.${EntityConventions.idColumnName} = $idExpression)',
@@ -970,8 +1114,10 @@ String _collaborationExpression(EntitySpec spec, {required bool write}) {
   if (collaboration == null) {
     throw StateError('A collaborator grant requires CollaborationAccess.');
   }
-  return '${_collaboratorFunction(spec.tableName, collaboration, write: write)}('
-      '${spec.tableName}.${spec.idField.columnName})';
+  final id = '${spec.tableName}.${spec.idField.columnName}';
+  if (!write) return _idSetProbe(id, collaboratorIdsFunction(spec.tableName));
+  return '${_collaboratorFunction(spec.tableName, collaboration, write: write)}'
+      '($id)';
 }
 
 /// Collaborators read through membership; they write only as editors when
@@ -991,8 +1137,10 @@ String _collaborationViewerExpression(EntitySpec spec) {
       'A workflow viewer expression requires additional readable states.',
     );
   }
-  return 'public.is_${spec.tableName}_viewer('
-      '${spec.tableName}.${spec.idField.columnName})';
+  return _idSetProbe(
+    '${spec.tableName}.${spec.idField.columnName}',
+    viewerIdsFunction(spec.tableName),
+  );
 }
 
 String _rpcAuthorizationExpression(
@@ -1309,7 +1457,7 @@ String _pushOperationRoutingSql(
         raise exception 'Create access denied' using errcode = '42501';
       end if;
 ${!spec.hasOwnershipReference && activitySource == null ? "      if (current_operation -> 'patch' ->> '${spec.ownerField.name}')::uuid\n          <> auth.uid() then\n        raise exception 'Owner must match authenticated user' using errcode = '42501';\n      end if;" : ''}
-${[_initialStateValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _actionInitialStateValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _foreignInitialValueValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _referenceValidation(spec, "current_operation -> 'patch'", indent: '      '), _workflowMembershipCreateValidationSql(spec, "current_operation -> 'patch'", indent: '      ')].where((section) => section.isNotEmpty).join('\n')}
+${[_initialStateValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _actionInitialStateValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _foreignInitialValueValidationSql(spec, "current_operation -> 'patch'", indent: '      '), _referenceValidation(spec, "current_operation -> 'patch'", rowOwnerExpression: "(current_operation -> 'patch' ->> '${spec.ownerField.name}')::uuid", indent: '      '), _workflowMembershipCreateValidationSql(spec, "current_operation -> 'patch'", indent: '      ')].where((section) => section.isNotEmpty).join('\n')}
 ${_convergentCreateSql(spec, '''${createOrderScopeLock.isEmpty ? '' : '$createOrderScopeLock\n'}${createOrderedIntent.isEmpty ? '' : '$createOrderedIntent\n'}      insert into public.${spec.tableName} ($createColumns)
       values ($createValues) returning * into canonical;${createOrderScopeAdvance.isEmpty ? '' : '\n$createOrderScopeAdvance'}''')}''',
     ));
@@ -2143,6 +2291,10 @@ end if;''';
   final referenceValidation = _referenceValidation(
     spec,
     "current_operation -> 'patch' -> 'targetScope'",
+    rowOwnerExpression: _currentRowOwnerExpression(
+      spec,
+      "(current_operation ->> 'entityId')::uuid",
+    ),
     indent: '',
   );
   final maximum = GeneratedOrderRanks.upperBoundaryValue;
@@ -2793,39 +2945,6 @@ void _emitSyncInfrastructure(
         'revoke all on public.local_entity_changes from anon, authenticated;',
       )
       ..writeln()
-      // A pull advances its cursor past every committed sequence, so a
-      // sequence must never commit after a later one. Writers append to the
-      // log one transaction at a time; the statement trigger runs before the
-      // identity allocates any sequence and holds the lock until commit.
-      ..writeln(
-        'create or replace function public.serialize_local_entity_changes()',
-      )
-      ..writeln('returns trigger')
-      ..writeln('language plpgsql')
-      ..writeln("set search_path = ''")
-      ..writeln('as \$\$')
-      ..writeln('begin')
-      ..writeln(
-        '  perform pg_catalog.pg_advisory_xact_lock('
-        "pg_catalog.hashtextextended('nodus.local_entity_changes', 0));",
-      )
-      ..writeln('  return null;')
-      ..writeln('end;')
-      ..writeln('\$\$;')
-      ..writeln(
-        'revoke all on function public.serialize_local_entity_changes() '
-        'from $supabaseApiRoles;',
-      )
-      ..writeln(
-        'drop trigger if exists local_entity_changes_serialize '
-        'on public.local_entity_changes;',
-      )
-      ..writeln(
-        'create trigger local_entity_changes_serialize before insert on '
-        'public.local_entity_changes for each statement execute function '
-        'public.serialize_local_entity_changes();',
-      )
-      ..writeln()
       // Who may pull each change is decided once, when it is recorded, so a
       // pull reads only the rows addressed to its caller instead of judging
       // every account's history. A change superseded by a later one takes its
@@ -2838,7 +2957,7 @@ void _emitSyncInfrastructure(
       )
       ..writeln(
         '  sequence bigint not null references public.local_entity_changes '
-        '(sequence) on delete cascade,',
+        '(sequence) on delete cascade on update cascade,',
       )
       ..writeln('  primary key (user_id, sequence)')
       ..writeln(');')
@@ -2854,6 +2973,8 @@ void _emitSyncInfrastructure(
         'revoke all on public.local_entity_change_recipients '
         'from anon, authenticated;',
       )
+      ..writeln()
+      ..write(_changeSequencingSql)
       ..writeln()
       ..write(_changeSignalSql);
   }
@@ -3023,7 +3144,14 @@ void _emitEntityFunctions(
         ..writeln(updateAuthorizationSql)
         ..writeln(deleteAuthorizationSql)
         ..writeln(_patchKeyValidation(spec, mutable, commandFields))
-        ..writeln(_referenceValidation(spec, 'p_patch', indent: '  '))
+        ..writeln(
+          _referenceValidation(
+            spec,
+            'p_patch',
+            rowOwnerExpression: _currentRowOwnerExpression(spec, 'p_id'),
+            indent: '  ',
+          ),
+        )
         ..writeln(
           '  select * into current_row from public.${spec.tableName} '
           'where ${spec.idField.columnName} = p_id for update;',
@@ -3313,7 +3441,7 @@ void _emitEntityFunctions(
       )
       ..writeln('    results := results || jsonb_build_array(receipt_result);')
       ..writeln('  end loop;')
-      ..writeln('  return results;')
+      ..writeln('  return public.settle_local_entity_push(results);')
       ..writeln('end;')
       ..writeln('\$\$;');
   }
@@ -3393,6 +3521,7 @@ void _emitEntityFunctions(
     ..writeln(
       "    where changes.entity_type = '${spec.className}' "
       'and changes.sequence > p_after_sequence '
+      'and changes.sequence < $stagedChangeSequenceFloor '
       'and ((changes.audience_user_id is null and '
       '(${_rpcAuthorizationExpression(spec, RlsOperation.select, 'entity.${spec.idField.columnName}')})) '
       'or changes.audience_user_id = auth.uid())',
@@ -3408,7 +3537,8 @@ void _emitEntityFunctions(
     ..writeln('  else')
     ..writeln(
       '    select coalesce(max(changes.sequence), p_after_sequence) into next_cursor '
-      'from public.local_entity_changes changes;',
+      'from public.local_entity_changes changes '
+      'where changes.sequence < $stagedChangeSequenceFloor;',
     )
     ..writeln('  end if;')
     ..writeln(
@@ -3786,9 +3916,19 @@ void _emitProtocolUpcaster(StringBuffer buffer, EntitySpec spec) {
     ..writeln('\$\$;');
 }
 
+String _currentRowOwnerExpression(EntitySpec spec, String idExpression) =>
+    '(select current_owner.${spec.ownerField.columnName} '
+    'from public.${spec.tableName} current_owner '
+    'where current_owner.${spec.idField.columnName} = $idExpression)';
+
+/// [rowOwnerExpression] is the owner of the row being written. A reference
+/// that is an access target shares its row with the readers of this row, so
+/// only the target's owner, or a writer keeping the target with the row's
+/// owner, may name it: reading a row never grants sharing it onward.
 String _referenceValidation(
   EntitySpec spec,
   String patchExpression, {
+  required String rowOwnerExpression,
   required String indent,
 }) {
   final lines = <String>[];
@@ -3804,7 +3944,7 @@ String _referenceValidation(
     final principals = requiresOwnerReference
         ? const [RlsPrincipal.owner]
         : reference.targetSelectPrincipals;
-    final allowed = requiresOwnerReference
+    final readable = requiresOwnerReference
         ? principals
               .map(
                 (principal) =>
@@ -3812,6 +3952,19 @@ String _referenceValidation(
               )
               .join(' or ')
         : _targetReadableByIdExpression(reference, id);
+    final sharesTarget =
+        field.isAccessTarget &&
+        !requiresOwnerReference &&
+        !field.isOwnerReference &&
+        field.accessTargetThroughColumnName == null;
+    final allowed = sharesTarget
+        ? '($readable) and ('
+              '${_targetPrincipalByIdExpression(reference, RlsPrincipal.owner, id)} '
+              'or (select target.${reference.targetOwnerColumnName} '
+              'from public.${reference.targetTableName} target '
+              'where target.${EntityConventions.idColumnName} = $id) '
+              '= $rowOwnerExpression)'
+        : readable;
     lines
       ..add(
         "$indent"
@@ -3880,6 +4033,235 @@ String _sqlLiteral(Object? value) => switch (value) {
 
 String _sqlDefaultLiteral(FieldSpec field) =>
     _sqlLiteral(field.persistedDefaultValue);
+
+/// A pull advances its cursor past every committed sequence, so no sequence
+/// may commit after a later one. Writers append to the log concurrently with
+/// staged sequences, and only commit one transaction at a time: under the
+/// change-log lock, which they then hold until commit, they renumber their
+/// staged rows in the order they wrote them, and their addressing follows. A
+/// receipt quoting a staged sequence is rewritten with it, and one whose row a
+/// later change of the same transaction superseded takes the last sequence
+/// committed with it.
+///
+/// A push commits its sequences as it answers, so its results quote them.
+/// Everything else, including a push nested in another function after
+/// `nodus.change_sequences` is set to `at_commit`, commits them through the
+/// deferred trigger.
+const _changeSequencingSql =
+    '''
+create sequence if not exists public.local_entity_changes_staged_sequence
+as bigint minvalue $stagedChangeSequenceFloor start with $stagedChangeSequenceFloor;
+revoke all on sequence public.local_entity_changes_staged_sequence from $supabaseApiRoles;
+
+create or replace function public.stage_local_entity_change()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+begin
+  new.sequence := pg_catalog.nextval('public.local_entity_changes_staged_sequence');
+  return new;
+end;
+\$\$;
+revoke all on function public.stage_local_entity_change() from $supabaseApiRoles;
+drop trigger if exists local_entity_changes_stage on public.local_entity_changes;
+create trigger local_entity_changes_stage
+before insert on public.local_entity_changes
+for each row execute function public.stage_local_entity_change();
+
+create or replace function public.local_entity_committed_result(
+  p_result jsonb,
+  p_sequences jsonb
+) returns jsonb
+language sql
+immutable
+set search_path = ''
+as \$\$
+  select p_result
+    || case when p_sequences ? (p_result ->> 'sequence')
+      then pg_catalog.jsonb_build_object(
+        'sequence', p_sequences -> (p_result ->> 'sequence')
+      )
+      else '{}'::jsonb end
+    || case when pg_catalog.jsonb_typeof(p_result -> 'relatedChanges') = 'array'
+      then pg_catalog.jsonb_build_object('relatedChanges', (
+        select coalesce(pg_catalog.jsonb_agg(
+          case when p_sequences ? (related.value ->> 'sequence')
+            then related.value || pg_catalog.jsonb_build_object(
+              'sequence', p_sequences -> (related.value ->> 'sequence')
+            )
+            else related.value end
+          order by related.ordinality
+        ), '[]'::jsonb)
+        from pg_catalog.jsonb_array_elements(p_result -> 'relatedChanges')
+          with ordinality related
+      ))
+      else '{}'::jsonb end;
+\$\$;
+revoke all on function public.local_entity_committed_result(jsonb, jsonb) from $supabaseApiRoles;
+
+create or replace function public.local_entity_quoted_sequences(p_result jsonb)
+returns setof bigint
+language sql
+immutable
+set search_path = ''
+as \$\$
+  select (p_result ->> 'sequence')::bigint
+  union all
+  select (related.value ->> 'sequence')::bigint
+  from pg_catalog.jsonb_array_elements(
+    case when pg_catalog.jsonb_typeof(p_result -> 'relatedChanges') = 'array'
+      then p_result -> 'relatedChanges'
+      else '[]'::jsonb end
+  ) related;
+\$\$;
+revoke all on function public.local_entity_quoted_sequences(jsonb) from $supabaseApiRoles;
+
+create or replace function public.local_entity_last_quoted_sequence(
+  p_result jsonb
+) returns bigint
+language sql
+immutable
+set search_path = ''
+as \$\$
+  select pg_catalog.max(quote.sequence)
+  from public.local_entity_quoted_sequences(p_result) quote(sequence);
+\$\$;
+revoke all on function public.local_entity_last_quoted_sequence(jsonb) from $supabaseApiRoles;
+create index if not exists local_entity_operation_receipts_staged_idx
+on public.local_entity_operation_receipts (user_id)
+where public.local_entity_last_quoted_sequence(result) >= $stagedChangeSequenceFloor;
+
+-- Commits this transaction's staged changes up to p_through, or all of them,
+-- and rewrites every receipt quoting them. Returns each staged sequence it
+-- committed or rewrote with its committed one.
+create or replace function public.commit_local_entity_changes(
+  p_through bigint default null
+) returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+declare
+  through bigint := coalesce(p_through, 9223372036854775807);
+  staged bigint[];
+  committed bigint[] := '{}';
+  quoted bigint[];
+  staged_sequence bigint;
+  committed_sequence bigint;
+  sequences jsonb;
+begin
+  select coalesce(pg_catalog.array_agg(changes.sequence order by changes.sequence), '{}')
+  into staged
+  from public.local_entity_changes changes
+  where changes.sequence between $stagedChangeSequenceFloor and through;
+  select coalesce(pg_catalog.array_agg(distinct quote.sequence), '{}')
+  into quoted
+  from public.local_entity_operation_receipts receipt
+  cross join lateral public.local_entity_quoted_sequences(receipt.result)
+    quote(sequence)
+  where public.local_entity_last_quoted_sequence(receipt.result)
+      >= $stagedChangeSequenceFloor
+    and quote.sequence between $stagedChangeSequenceFloor and through;
+  if pg_catalog.cardinality(staged) = 0 and pg_catalog.cardinality(quoted) = 0 then
+    return '{}'::jsonb;
+  end if;
+  perform pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('nodus.local_entity_changes', 0)
+  );
+  foreach staged_sequence in array staged loop
+    update public.local_entity_changes changes
+    set sequence = default
+    where changes.sequence = staged_sequence
+    returning changes.sequence into committed_sequence;
+    committed := committed || committed_sequence;
+  end loop;
+  if pg_catalog.cardinality(staged) = 0 then
+    committed_sequence := pg_catalog.nextval(
+      pg_catalog.pg_get_serial_sequence('public.local_entity_changes', 'sequence')
+    );
+  end if;
+  -- A quoted change superseded within its transaction has no row left, and
+  -- takes the last sequence committed with it.
+  select pg_catalog.jsonb_object_agg(
+    mapping.staged_value::text,
+    mapping.committed_value
+  )
+  into sequences
+  from (
+    select written.staged_value, written.committed_value
+    from rows from (pg_catalog.unnest(staged), pg_catalog.unnest(committed))
+      written(staged_value, committed_value)
+    union
+    select quote.sequence, committed_sequence
+    from pg_catalog.unnest(quoted) quote(sequence)
+    where quote.sequence <> all(staged)
+  ) mapping;
+  if pg_catalog.cardinality(quoted) > 0 then
+    update public.local_entity_operation_receipts receipt
+    set result = public.local_entity_committed_result(receipt.result, sequences)
+    where public.local_entity_last_quoted_sequence(receipt.result)
+        >= $stagedChangeSequenceFloor
+      and exists (
+        select 1
+        from public.local_entity_quoted_sequences(receipt.result) quote(sequence)
+        where quote.sequence between $stagedChangeSequenceFloor and through
+      );
+  end if;
+  return sequences;
+end;
+\$\$;
+revoke all on function public.commit_local_entity_changes(bigint) from $supabaseApiRoles;
+
+-- Fires after every trigger that addresses the row, so it commits only the
+-- rows written up to this one: under immediate constraints the rows a
+-- statement wrote after it are still to be addressed.
+create or replace function public.commit_local_entity_changes_at_commit()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+begin
+  perform public.commit_local_entity_changes(new.sequence);
+  return null;
+end;
+\$\$;
+revoke all on function public.commit_local_entity_changes_at_commit() from $supabaseApiRoles;
+drop trigger if exists local_entity_changes_commit on public.local_entity_changes;
+create constraint trigger local_entity_changes_commit
+after insert on public.local_entity_changes
+deferrable initially deferred
+for each row execute function public.commit_local_entity_changes_at_commit();
+
+create or replace function public.settle_local_entity_push(p_results jsonb)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+declare
+  sequences jsonb;
+begin
+  if pg_catalog.current_setting('nodus.change_sequences', true) = 'at_commit' then
+    return p_results;
+  end if;
+  sequences := public.commit_local_entity_changes();
+  if sequences = '{}'::jsonb then
+    return p_results;
+  end if;
+  return (
+    select coalesce(pg_catalog.jsonb_agg(
+      public.local_entity_committed_result(result.value, sequences)
+      order by result.ordinality
+    ), '[]'::jsonb)
+    from pg_catalog.jsonb_array_elements(p_results) with ordinality result
+  );
+end;
+\$\$;
+revoke all on function public.settle_local_entity_push(jsonb) from $supabaseApiRoles;
+''';
 
 /// Wakes each recipient's devices once per transaction through a private
 /// Realtime Broadcast on `nodus:<user id>`, which the

@@ -1238,7 +1238,7 @@ void main() {
         ),
       ),
       contains(
-        'create policy work_items_select_authenticated on '
+        'create policy work_items_select on '
         'public.work_items for select to authenticated using '
         '((select auth.uid()) is not null);',
       ),
