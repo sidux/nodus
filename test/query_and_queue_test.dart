@@ -2873,6 +2873,38 @@ void main() {
     expect(replacement.items, hasLength(1));
   });
 
+  test('Given a query, When it recomputes to the identities it already '
+      'holds, Then its observers are not notified, and When its membership '
+      'changes, Then they are', () {
+    final one = _Item('One');
+    final source = ObservableList<_Item>.of([one]);
+    final active = EqualityEntityField<_Item, bool>(
+      name: 'isActive',
+      read: (item) => item.isActive,
+      encode: (value) => value,
+    );
+    final cache = LocalEntityQueryCache<_Item>(
+      source: ReadOnlyObservableList(source),
+    );
+    addTearDown(cache.dispose);
+    final query = cache.acquire(EntityQuerySpec(where: active.equals(true)));
+    addTearDown(query.dispose);
+    var notifications = 0;
+    final dispose = reaction((_) => query.state.value, (_) => notifications++);
+    addTearDown(dispose.call);
+
+    final two = _Item('Two')..isActive = false;
+    runInAction(() => source.add(two));
+
+    expect(query.items, [one]);
+    expect(notifications, 0, reason: 'an inactive item leaves it as it was');
+
+    runInAction(() => two.isActive = true);
+
+    expect(query.items, [one, two]);
+    expect(notifications, 1);
+  });
+
   test('watched query state owns and releases one cache lease', () async {
     final invalidations =
         StreamController<EntityProjectionChange<_Item>>.broadcast(sync: true);

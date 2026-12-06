@@ -2148,11 +2148,36 @@ final class EntityProjectionChange<E> {
   }
 }
 
+/// A query's lifecycle and the entity identities it holds.
+///
+/// Two states are equal when they are the same kind and hold the same
+/// identities in the same order, so a query that recomputes to what it
+/// already holds, as after an edit to a field it does not select on, does
+/// not notify its observers again. Field changes reach observers through the
+/// entities themselves.
 sealed class EntityQueryState<E> {
   const EntityQueryState({required this.items, required this.hasMore});
 
   final List<E> items;
   final bool hasMore;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other.runtimeType != runtimeType || other is! EntityQueryState<E>) {
+      return false;
+    }
+    if (other.hasMore != hasMore || other.items.length != items.length) {
+      return false;
+    }
+    for (var index = 0; index < items.length; index++) {
+      if (!identical(other.items[index], items[index])) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(runtimeType, hasMore, items.length);
 }
 
 final class EntityQueryInitialLoading<E> extends EntityQueryState<E> {
@@ -2180,6 +2205,15 @@ final class EntityQueryFailure<E> extends EntityQueryState<E> {
   });
 
   final Object error;
+
+  @override
+  bool operator ==(Object other) =>
+      other is EntityQueryFailure<E> &&
+      identical(other.error, error) &&
+      super == other;
+
+  @override
+  int get hashCode => Object.hash(super.hashCode, identityHashCode(error));
 }
 
 final class EntityQueryDisposed<E> extends EntityQueryState<E> {
