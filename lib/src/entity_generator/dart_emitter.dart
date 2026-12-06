@@ -824,6 +824,7 @@ void _emitRecord(StringBuffer buffer, EntitySpec spec) {
       spec.commands.isNotEmpty ||
       spec.draftEditableFields.isNotEmpty ||
       spec.draftEditableVariants.isNotEmpty ||
+      spec.fields.any((field) => field.autoUpdated) ||
       spec.fields.any((field) => field.isMutable && !spec.isCommandOnly(field));
   buffer
     ..writeln(
@@ -1040,6 +1041,7 @@ void _emitRecord(StringBuffer buffer, EntitySpec spec) {
     _emitCommand(buffer, spec, command);
   }
   _emitGeneratedDraftMutation(buffer, spec);
+  _emitGeneratedUpdatedAtTouch(buffer, spec);
   if (spec.canCollaborate) {
     _emitRecordCollaborationApi(buffer, spec);
   }
@@ -1405,6 +1407,64 @@ void _emitGeneratedDraftMutation(StringBuffer buffer, EntitySpec spec) {
     buffer.writeln('        _${autoUpdated.name}Store.value = oldUpdatedAt;');
   }
   buffer
+    ..writeln('      },')
+    ..writeln('    );')
+    ..writeln('    return _generatedMutationCompletion(_generatedLocalCommit);')
+    ..writeln('  }');
+}
+
+/// Emits the touch an aggregate draft records on its root when only the
+/// root's aggregate parts changed, so the root reads as edited too.
+void _emitGeneratedUpdatedAtTouch(StringBuffer buffer, EntitySpec spec) {
+  final autoUpdated = spec.fields
+      .where((field) => field.autoUpdated)
+      .firstOrNull;
+  buffer
+    ..writeln()
+    ..writeln('  @override');
+  if (autoUpdated == null) {
+    buffer
+      ..writeln('  Future<void> touchGeneratedUpdatedAt() =>')
+      ..writeln(
+        "      throw UnsupportedError('${spec.className} has no updatedAt.');",
+      );
+    return;
+  }
+  final store = '_${autoUpdated.name}Store';
+  buffer.writeln('  Future<void> touchGeneratedUpdatedAt() {');
+  if (spec.fields.any(
+    (field) => field.name == EntityConventions.deletedAtFieldName,
+  )) {
+    buffer.writeln(
+      '    if (_deletedAtStore.value != null) return Future.value();',
+    );
+  }
+  buffer
+    ..writeln('    final mutationTime = _clock.nowUtc();')
+    ..writeln('    final oldUpdatedAt = $store.value;')
+    ..writeln('    final previousRevision = _localRevision;')
+    ..writeln('    final mutationRevision = ++_localRevision;')
+    ..writeln('    runInAction(() => $store.value = mutationTime);')
+    ..writeln(
+      '    _generatedLocalCommit = '
+      '_mutationSink.recordEntityMutation<${spec.className}>(',
+    )
+    ..writeln('      entity: this,')
+    ..writeln(
+      '      patch: ${_fieldReference(spec, autoUpdated)}.patch(mutationTime),',
+    )
+    ..writeln('      syncPatch: TypedEntityPatch<${spec.className}>.empty(),')
+    ..writeln('      occurredAt: mutationTime,');
+  if (spec.hasActivityTrackedCapability) {
+    buffer.writeln(
+      "      activityOperation: ActivityOperation.action('edit'),",
+    );
+  }
+  buffer
+    ..writeln('      rollbackIfCurrent: () {')
+    ..writeln('        if (_localRevision != mutationRevision) return;')
+    ..writeln('        _localRevision = previousRevision;')
+    ..writeln('        $store.value = oldUpdatedAt;')
     ..writeln('      },')
     ..writeln('    );')
     ..writeln('    return _generatedMutationCompletion(_generatedLocalCommit);')

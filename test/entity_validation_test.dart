@@ -3723,6 +3723,8 @@ abstract class Task implements OwnedBy<Task, Account> {
 
   @Composition(inverse: 'summaryTask')
   abstract final LocalId<Document> summaryId;
+
+  abstract final DateTime updatedAt;
 }
 ''', fileName: 'task.dart')
             ..['nodus|lib/account.dart'] = 'final class Account {}'
@@ -3756,10 +3758,14 @@ abstract class Document implements OwnedBy<Document, Account>, Component {
               isNot(contains('OrderRank get generatedOrderRank')),
               contains('principals: const [RlsPrincipal.owner]'),
               contains('principals: const [RlsPrincipal.relationship]'),
+              contains("throw UnsupportedError('Document has no updatedAt.')"),
             ]),
           ),
           'nodus|lib/task.entity.g.dart': decodedMatches(
             allOf([
+              contains('Future<void> touchGeneratedUpdatedAt() {'),
+              contains('patch: TaskFields.updatedAt.patch(mutationTime),'),
+              contains('syncPatch: TypedEntityPatch<Task>.empty(),'),
               contains('composition: true'),
               contains('ReferenceDeleteAction.restrict'),
               contains(
@@ -3810,6 +3816,17 @@ abstract class Document implements OwnedBy<Document, Account>, Component {
               contains('await _document._saveRootTree()'),
               contains('await _summary._saveRootTree()'),
               contains('return root.save()'),
+              contains('_partsChanged = rootMutations != partMutations;'),
+              contains(
+                '_rootChanged =\n'
+                '        _entityGraph._coordinator.transactionMutationCount != '
+                'rootMutations;',
+              ),
+              contains(
+                'if (_partsChanged && !_rootChanged) {\n'
+                '      await root.entity!.generatedAccess'
+                '.touchGeneratedUpdatedAt();',
+              ),
             ]),
           ),
           'nodus|supabase/nodus/schema.sql': decodedMatches(

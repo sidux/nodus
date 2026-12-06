@@ -1611,6 +1611,18 @@ void _emitAggregateRootDrafts(
         ..writeln('  final $type _$name;')
         ..writeln('  $type get $name => _$name;');
     }
+    // A root that tracks its edit time reads as edited when only its own
+    // parts change, such as a note whose body alone was rewritten. Links to
+    // independent entities are not its content and leave it untouched.
+    final touchesRoot =
+        target.fields.any((field) => field.autoUpdated) &&
+        (members.isNotEmpty || compositions.isNotEmpty);
+    const mutationCount = '_entityGraph._coordinator.transactionMutationCount';
+    if (touchesRoot) {
+      buffer
+        ..writeln('  bool _rootChanged = false;')
+        ..writeln('  bool _partsChanged = false;');
+    }
     buffer
       ..writeln('  bool _consumed = false;')
       ..writeln('  @override bool get isCreating => root.isCreating;')
@@ -1640,28 +1652,64 @@ void _emitAggregateRootDrafts(
       ..writeln('  }')
       ..writeln()
       ..writeln('  Future<$targetName> _saveRootTree() async {');
+    if (touchesRoot && compositions.isNotEmpty) {
+      buffer.writeln('    final partMutations = $mutationCount;');
+    }
     for (final (field, _) in compositions) {
       buffer.writeln(
         '    await _${field.reference!.accessorName}._saveRootTree();',
       );
     }
+    if (touchesRoot) {
+      buffer.writeln('    final rootMutations = $mutationCount;');
+      if (compositions.isNotEmpty) {
+        buffer.writeln('    _partsChanged = rootMutations != partMutations;');
+      }
+      buffer
+        ..writeln('    final saved = await root.save();')
+        ..writeln('    _rootChanged = $mutationCount != rootMutations;')
+        ..writeln('    return saved;');
+    } else {
+      buffer.writeln('    return root.save();');
+    }
     buffer
-      ..writeln('    return root.save();')
       ..writeln('  }')
       ..writeln()
       ..writeln('  Future<void> _saveMemberTree() async {');
+    if (touchesRoot && members.isNotEmpty) {
+      buffer.writeln('    var partMutations = $mutationCount;');
+    }
     for (final (_, field) in members) {
       buffer.writeln('    await _${field.reference!.inverseName}.save();');
+    }
+    if (touchesRoot && members.isNotEmpty) {
+      buffer.writeln('    _partsChanged |= $mutationCount != partMutations;');
     }
     for (final relationship in relationships) {
       buffer.writeln(
         '    await _${relationship.relationship.ownerReference.reference!.inverseName}.save();',
       );
     }
+    if (touchesRoot && compositions.isNotEmpty) {
+      buffer.writeln(
+        '    ${members.isEmpty ? 'final ' : ''}partMutations = $mutationCount;',
+      );
+    }
     for (final (field, _) in compositions) {
       buffer.writeln(
         '    await _${field.reference!.accessorName}._saveMemberTree();',
       );
+    }
+    if (touchesRoot && compositions.isNotEmpty) {
+      buffer.writeln('    _partsChanged |= $mutationCount != partMutations;');
+    }
+    if (touchesRoot) {
+      buffer
+        ..writeln('    if (_partsChanged && !_rootChanged) {')
+        ..writeln(
+          '      await root.entity!.generatedAccess.touchGeneratedUpdatedAt();',
+        )
+        ..writeln('    }');
     }
     buffer
       ..writeln('  }')

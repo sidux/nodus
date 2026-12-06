@@ -1312,6 +1312,14 @@ failure, and releases every retained lease. It MUST NOT perform external I/O or
 wait for remote synchronization. An ordinary `<Entity>MutationDraft` continues
 to own only one entity; aggregate topology MUST NOT be added to it ad hoc.
 
+A root's automatic `updatedAt` covers its aggregate content. When a save
+changes a component or aggregate-member child but no field of the root itself,
+the generated save records one touch on the root after its parts: `updatedAt`
+advances locally and an empty patch makes each target advance it as well, so
+a note whose body alone changed reads as edited everywhere. Active relationship
+memberships link independent entities and never touch the root. A save that
+changes nothing, and a deleted root, record no touch.
+
 ### 6.3 Generated and semantic actions
 
 A declarative action is fully described by typed target fields, values,

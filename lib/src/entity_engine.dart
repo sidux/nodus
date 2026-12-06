@@ -393,6 +393,11 @@ abstract interface class GeneratedEntityAccess<E> {
     required TypedEntityPatch<E> candidate,
   });
 
+  /// Marks the entity edited because its aggregate parts changed: advances
+  /// its automatic `updatedAt` and queues an empty patch, whose acceptance
+  /// advances the remote one too. A deleted entity is left unchanged.
+  Future<void> touchGeneratedUpdatedAt();
+
   Future<void> awaitGeneratedLocalCommit(int expectedRevision);
 }
 
@@ -5288,6 +5293,19 @@ final class LocalEntityGraphCoordinator
       _currentTransaction?.pending;
 
   bool get _ownsCurrentTransaction => _currentTransaction != null;
+
+  /// How many local mutations the graph transaction owned by the current flow
+  /// has recorded so far.
+  ///
+  /// Generated aggregate drafts compare it around a part's save to learn
+  /// whether that part changed anything.
+  int get transactionMutationCount {
+    final pending = _transactionBuffer;
+    if (pending == null) {
+      throw StateError('No graph transaction is active in this flow.');
+    }
+    return pending.length;
+  }
 
   Future<R> _runJoinedTransaction<R>(FutureOr<R> Function() body) async {
     final pending = _transactionBuffer!;
