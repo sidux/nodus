@@ -44,6 +44,52 @@ String emitEntityGraphSupabaseSql(EntityGraphSpec graph) {
       .map((entity) => _changeRecipientsCase(graph, entity))
       .join('\n');
   final recipientsFunction = '${graphName}_change_recipients';
+  // Every change is addressed to its owner, and these owners may always read
+  // their entities, so a snapshot published to one repeats what they pull.
+  // An owner reading only through a relationship may lose and regain the
+  // entity, so their snapshots stay.
+  final ownerReadTypes = inboundEntities
+      .where(
+        (entity) =>
+            !entity.isActivityEntry &&
+            !broadcastTypes.contains(_sqlLiteral(entity.className)) &&
+            entity.security.grants.any(
+              (grant) =>
+                  grant.operation == RlsOperation.select &&
+                  grant.principal == RlsPrincipal.owner,
+            ),
+      )
+      .map((entity) => _sqlLiteral(entity.className))
+      .toList(growable: false);
+  final ownerSnapshotSql = ownerReadTypes.isEmpty
+      ? ''
+      : '''
+
+
+-- An owner who may always read an entity is addressed every change to it, so
+-- a snapshot published to them only repeats one they already pull.
+
+create or replace function public.skip_${graphName}_owner_snapshot()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+begin
+  if new.audience_user_id = new.owner_id
+    and not new.is_revocation
+    and new.entity_type in (${ownerReadTypes.join(', ')}) then
+    return null;
+  end if;
+  return new;
+end;
+\$\$;
+
+revoke all on function public.skip_${graphName}_owner_snapshot() from $supabaseApiRoles;
+drop trigger if exists local_entity_changes_skip_owner_snapshot_$graphName on public.local_entity_changes;
+create trigger local_entity_changes_skip_owner_snapshot_$graphName
+before insert on public.local_entity_changes
+for each row execute function public.skip_${graphName}_owner_snapshot();''';
   // Only committed sequences: a change this transaction staged has none yet.
   final addressedChanges = broadcastTypes.isEmpty
       ? 'select recipient.sequence from public.local_entity_change_recipients '
@@ -157,7 +203,7 @@ revoke all on function public.address_${graphName}_change() from $supabaseApiRol
 drop trigger if exists local_entity_changes_address_$graphName on public.local_entity_changes;
 create trigger local_entity_changes_address_$graphName
 after insert on public.local_entity_changes
-for each row execute function public.address_${graphName}_change();
+for each row execute function public.address_${graphName}_change();$ownerSnapshotSql
 
 -- One globally ordered pull contract for this synchronization target. It reads
 -- only the changes addressed to the caller, by index, in sequence order. A page

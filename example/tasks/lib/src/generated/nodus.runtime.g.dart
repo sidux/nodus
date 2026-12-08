@@ -1,6 +1,6 @@
 // GENERATED FILE. DO NOT EDIT.
 // Source: package:tasks_example/nodus.lock
-// Schema fingerprint: 522c2a2e6f7b934ce58ea07d6e614be380442b52dc255f0ba5d8b7f2880dc6e1
+// Schema fingerprint: 72eb17a3dfaec75fe908b2e6c7a23a424bedcfccd2bc051226aafe23f37ed7d8
 // ignore_for_file: unused_field, unnecessary_non_null_assertion, type=lint
 
 import 'dart:async';
@@ -286,7 +286,8 @@ final class TasksExampleEntityGraph {
       definition: TasksExampleMetadata.definition,
       authenticatedPrincipalId: accountId.value,
       autoSync: autoSync,
-      detachedIdentityRoots: detached ? const [] : null,
+      identityRoots: const [],
+      isDetached: detached,
       clock: clock,
       idGenerator: idGenerator,
       diagnostics: diagnostics,

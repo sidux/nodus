@@ -3537,7 +3537,7 @@ final class LocalEntityEngine<E, T extends TypedGeneratedEntityRecord<E>>
         return const SyncFailureOutcome(continueDraining: true);
       }
       final retryAt = clock.nowUtc().add(
-        _syncRetryDelay(item.id, nextAttemptCount),
+        _syncRetryDelay(item.id, nextAttemptCount, typed),
       );
       await database.customStatement(
         "update local_entity_sync_work set status = 'retryableFailure', "
@@ -4709,7 +4709,8 @@ final class LocalEntityGraphCoordinator
     required this.definition,
     required this.authenticatedPrincipalId,
     required this.autoSync,
-    this.detachedIdentityRoots,
+    this.identityRoots = const [],
+    this.isDetached = false,
     this.clock = const SystemClock(),
     this.idGenerator = const UuidV7EntityIdGenerator(),
     this.diagnostics = const NoopLocalEntityDiagnostics(),
@@ -4763,14 +4764,17 @@ final class LocalEntityGraphCoordinator
   final LocalEntityDiagnostics diagnostics;
   final bool autoSync;
 
-  /// The identity roots a detached graph provisions itself, or null for a
-  /// graph connected to its targets.
+  /// The entity types of the identity-owned roots the server provisions for
+  /// every account, each identified by the account's own ID.
   ///
-  /// A detached graph keeps every change on the device: its work queues
+  /// A connected graph's first pull reads them before the change log; a
+  /// detached graph provisions them itself.
+  final List<String> identityRoots;
+
+  /// Whether this graph is detached from every target: its work queues
   /// durably but no target is ever asked to push or pull it, until another
   /// account's store adopts it.
-  final List<String>? detachedIdentityRoots;
-  bool get isDetached => detachedIdentityRoots != null;
+  final bool isDetached;
   final Set<String> _expectedEntityTypes;
   late final Map<String, List<CompositionDefinition>> _compositionsByAggregate =
       _indexCompositions(
@@ -4951,9 +4955,9 @@ final class LocalEntityGraphCoordinator
       throw StateError('Entity graph is missing engines: $missing.');
     }
     _started = true;
-    if (detachedIdentityRoots case final roots?) {
+    if (isDetached) {
       final provisionedAt = clock.nowUtc();
-      for (final entityType in roots) {
+      for (final entityType in identityRoots) {
         await _engineFor(
           entityType,
         )._provisionDetachedRoot(authenticatedPrincipalId, provisionedAt);
@@ -6342,6 +6346,9 @@ final class LocalEntityGraphCoordinator
   }
 
   Future<void> _completePull(PullSyncWorkItem item, PullResult result) async {
+    if (result.requestedAfter == ServerSequence.zero) {
+      await _storeIdentityRoots(item.target);
+    }
     final resolved =
         <
           (
@@ -6791,6 +6798,64 @@ final class LocalEntityGraphCoordinator
     return holders;
   }
 
+  /// Stores and shows the server's copy of the account's identity roots that
+  /// [target] serves, ahead of the first page of its change log.
+  ///
+  /// A first pull reads all the history the account may see, in which a root
+  /// such as the account's profile sits wherever it last changed, often on
+  /// the last pages, while the application needs it first. The change that
+  /// lists it later applies as a no-op. A root that cannot be read now
+  /// arrives with its page instead.
+  Future<void> _storeIdentityRoots(SyncTargetId target) async {
+    final roots = await Future.wait([
+      for (final entityType in identityRoots)
+        if (definition.syncBindingFor(entityType).target == target)
+          _readIdentityRoot(_engineFor(entityType)),
+    ]);
+    final resolved =
+        <
+          (
+            _ErasedLocalEntityEngine,
+            RemoteEntityChange,
+            _MergedRemoteProjection,
+          )
+        >[];
+    _afterCommit.clear();
+    await database.transaction(() async {
+      for (final root in roots.nonNulls) {
+        await _applyPulledChange(
+          root,
+          target: target,
+          resolved: resolved,
+          acknowledgedWorkIds: {},
+        );
+      }
+    });
+    await _runAfterCommit();
+    _publishResolved(resolved);
+  }
+
+  Future<RemoteEntityChange?> _readIdentityRoot(
+    _ErasedLocalEntityEngine engine,
+  ) async {
+    final loader = engine._backend;
+    if (loader is! SnapshotSyncAdapter) return null;
+    try {
+      final snapshot = await loader.fetchSnapshot(
+        engine.descriptor.parseIdentity(authenticatedPrincipalId),
+      );
+      if (snapshot == null) return null;
+      return RemoteEntityChange(
+        identity: snapshot.identity,
+        serverVersion: snapshot.serverVersion,
+        fields: snapshot.fields,
+        serverSequence: ServerSequence.zero,
+      );
+    } on Object {
+      return null;
+    }
+  }
+
   /// Repairs what keeps changes parked for [target] since an earlier pull:
   /// the server's current copy of each parked entity and of every local
   /// entity holding one of its unique values, to apply before them. A holder
@@ -7140,7 +7205,9 @@ final class LocalEntityGraphCoordinator
       );
       return const SyncFailureOutcome(continueDraining: true);
     }
-    final retryAt = clock.nowUtc().add(_syncRetryDelay(item.id, attemptCount));
+    final retryAt = clock.nowUtc().add(
+      _syncRetryDelay(item.id, attemptCount, failure),
+    );
     await database.customStatement(
       "update local_entity_sync_work set status = 'retryableFailure', "
       'attempt_count = ?, lease_until = null, next_attempt_at = ?, '
@@ -7923,7 +7990,20 @@ SyncWorkStatus _failedSyncWorkStatus(
   SyncFailureKind.conflict => SyncWorkStatus.retryableFailure,
 };
 
-Duration _syncRetryDelay(int workId, int attemptCount) {
+/// How long paused work waits before the queue asks again on its own.
+const _pausedSyncRetryDelay = Duration(hours: 1);
+
+/// How long failed work waits before the queue retries it on its own.
+///
+/// Work a push guard paused waits for the account to change rather than for
+/// time to pass, and the application synchronizes when that may have happened,
+/// so asking again every few minutes would only be refused again.
+Duration _syncRetryDelay(
+  int workId,
+  int attemptCount,
+  SyncBackendException failure,
+) {
+  if (failure.code == pausedSyncCode) return _pausedSyncRetryDelay;
   final exponent = math.min(attemptCount - 1, 8);
   final baseMilliseconds = math.min(300000, 1000 * (1 << exponent));
   final jitterBasis = ((workId * 1103515245) + (attemptCount * 12345)) & 1023;

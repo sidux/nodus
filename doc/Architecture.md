@@ -2742,6 +2742,15 @@ meanwhile; the signal requests another pull. Every pull-capable target lane owns
 retry state, signal subscription, and diagnostics. Resources are shared per
 target, not allocated per entity.
 
+A target's first pull, from an empty cursor, reads all the history the
+account may see, and an identity-owned root such as the account's profile
+sits wherever it last changed, often pages away. Before applying that first
+page, the runtime reads the server snapshot of each identity root the target
+serves and stores and publishes it on its own, so an application that needs
+the root to route does not wait for the whole history. The change that lists
+the root later applies as a no-op. A root that cannot be read then, offline
+or refused, simply arrives with its page.
+
 Cursor expiration triggers the adapter's canonical snapshot recovery in bounded
 pages. The runtime atomically replaces accepted bases and the cursor, preserves
 local-only state, and rebases replicated pending operations before publishing
@@ -2967,20 +2976,12 @@ predicate that every generated push function asks, with the entity type name,
 right after authentication. Account-level access that is not a row grant, such
 as a paid plan, is decided there, once for the whole target, never per entity
 or in feature code. A refusal raises SQLSTATE `PN402`, which adapters map to
-retryable `sync_paused` work: the outbound queue keeps the work and retries it
-with backoff, so nothing is rolled back while access is suspended. Pulls are
-never guarded, so a paused account still receives the changes, including the
-server-authored field that restores its access.
-
-A target MAY name one push guard in `nodus.lock`: an application SQL
-predicate that every generated push function asks, with the entity type name,
-right after authentication. Account-level access that is not a row grant, such
-as a paid plan, is decided there, once for the whole target, never per entity
-or in feature code. A refusal raises SQLSTATE `PN402`, which adapters map to
-retryable `sync_paused` work: the outbound queue keeps the work and retries it
-with backoff, so nothing is rolled back while access is suspended. Pulls are
-never guarded, so a paused account still receives the changes, including the
-server-authored field that restores its access.
+retryable `sync_paused` work: the outbound queue keeps the work, so nothing is
+rolled back while access is suspended. Access returns when the account changes,
+not with time, so paused work retries on its own only hourly; the application
+synchronizes when the account's access may have returned, which retries it at
+once. Pulls are never guarded, so a paused account still receives the changes,
+including the server-authored field that restores its access.
 
 Direct table writes that bypass optimistic concurrency, idempotency, capture,
 or authorization are forbidden for ordinary clients.
@@ -3149,7 +3150,14 @@ The architecture MUST make common costs explicit and bounded:
   reads only the changes addressed to its caller, by index, so a first sync
   or an incremental pull costs what the caller may see, never the size of
   other accounts' history. Access gained later arrives as its own addressed
-  snapshot, and entities every account may read are pulled by type instead;
+  snapshot, and entities every account may read are pulled by type instead.
+  Every change is addressed to the entity's owner, so no snapshot is kept for
+  an owner who may always read it; an owner who reads only through a
+  relationship may lose and regain it, so theirs stays. An account's snapshot
+  of an entity goes once a later change of it is addressed to that account,
+  so the log never makes a device read the same entity twice to learn its
+  latest state. A revocation stays, since the change after it can leave the
+  log with its departed owner;
 - a pulled page is applied with composition components before the
   aggregates that hold them, keeping each entity type's order. Gaining
   access can make an older aggregate change visible ahead of the component

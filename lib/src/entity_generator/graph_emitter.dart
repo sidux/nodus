@@ -2709,10 +2709,11 @@ void _emitEntityGraphRuntime(
     ..writeln('      authenticatedPrincipalId: accountId.value,')
     ..writeln('      autoSync: autoSync,')
     ..writeln(
-      '      detachedIdentityRoots: detached ? const ['
+      '      identityRoots: const ['
       '${_identityRootTypes(graph).map((type) => "'$type'").join(', ')}'
-      '] : null,',
+      '],',
     )
+    ..writeln('      isDetached: detached,')
     ..writeln('      clock: clock,')
     ..writeln('      idGenerator: idGenerator,')
     ..writeln('      diagnostics: diagnostics,')
@@ -2948,7 +2949,8 @@ void _emitEntityGraphRuntime(
 }
 
 /// The identity-owned roots the server provisions for every account, which a
-/// detached graph provisions itself.
+/// connected graph's first pull reads first and a detached graph provisions
+/// itself.
 List<String> _identityRootTypes(EntityGraphSpec graph) => [
   for (final binding in graph.syncBindings)
     if (binding.entity.ownership == Ownership.identity &&

@@ -2976,7 +2976,9 @@ void _emitSyncInfrastructure(
       ..writeln()
       ..write(_changeSequencingSql)
       ..writeln()
-      ..write(_changeSignalSql);
+      ..write(_changeSignalSql)
+      ..writeln()
+      ..write(_changeSupersessionSql);
   }
   buffer
     ..writeln()
@@ -4310,4 +4312,42 @@ create trigger local_entity_change_recipients_signal
 after insert on public.local_entity_change_recipients
 referencing new table as added
 for each statement execute function public.signal_local_entity_change_recipients();
+''';
+
+/// A snapshot addressed to one account, published when it gained access,
+/// says what the entity was then. Once a later change of the entity is
+/// addressed to that account, the account pulls it after the snapshot with
+/// the same or a newer version, so the snapshot only costs every device that
+/// has not pulled it yet a row to read; it goes. A revocation stays: the
+/// change after it can leave the log, such as with its departed owner, and
+/// nothing else would then tell the account the entity is gone.
+const _changeSupersessionSql =
+    '''
+create or replace function public.supersede_local_entity_audience_changes()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as \$\$
+begin
+  delete from public.local_entity_changes superseded
+  using added
+  join public.local_entity_changes addressed
+    on addressed.sequence = added.sequence
+  where addressed.audience_user_id is null
+    and not superseded.is_revocation
+    and superseded.entity_type = addressed.entity_type
+    and superseded.entity_id = addressed.entity_id
+    and superseded.audience_user_id = added.user_id
+    and superseded.sequence < addressed.sequence;
+  return null;
+end;
+\$\$;
+revoke all on function public.supersede_local_entity_audience_changes() from $supabaseApiRoles;
+drop trigger if exists local_entity_change_recipients_supersede
+on public.local_entity_change_recipients;
+create trigger local_entity_change_recipients_supersede
+after insert on public.local_entity_change_recipients
+referencing new table as added
+for each statement execute function public.supersede_local_entity_audience_changes();
 ''';

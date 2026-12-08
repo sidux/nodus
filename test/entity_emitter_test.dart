@@ -1366,8 +1366,10 @@ void main() {
     expect(sql, contains('audience_user_id'));
     expect(
       'delete from public.local_entity_changes'.allMatches(sql),
-      hasLength(2),
-      reason: 'Entity and audience histories each retain one latest snapshot.',
+      hasLength(3),
+      reason:
+          'Entity and audience histories each retain one latest snapshot, '
+          'and a later change addressed to an audience supersedes its own.',
     );
     expect(sql, contains('local_entity_changes_identity_idx'));
     expect(
