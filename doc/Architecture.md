@@ -2372,7 +2372,12 @@ registration whose owner does not answer within a bounded wait is treated as
 left by an isolate that ended without closing its graph, and the claimant
 replaces it. The application
 presents that store-in-use state, such as "open in another tab" with an
-action to use it here, and offers no entity data until it owns the store. Keeping several live graphs coherent by broadcasting
+action to use it here, and offers no entity data until it owns the store. On
+a device, where besides the application only background work (a widget
+action, a push, a scheduled task) holds the store, the application takes the
+store over while it loads instead, and background work hands its request to
+the runtime that owns the store, opening a short-lived graph of its own only
+when no runtime does. Keeping several live graphs coherent by broadcasting
 committed changes and reloading projections is forbidden: identity maps,
 query membership, outbound queue ordering, synchronization leases, and pull
 cursors each assume a single owner, and a second graph would replay, reorder,
