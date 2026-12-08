@@ -58,10 +58,12 @@
   explicit `NodusMigrationPlan.acknowledgeGenerated()` review decision.
 - Grants each account's local store to one live entity graph at a time. The
   web store claims it through an exclusive Web Lock shared by every tab of the
-  origin; a second claimant fails with `LocalStoreInUseException` before any
-  sync connector starts, and `AccountEntityGraphSession` publishes
-  `AccountEntityGraphStoreInUse` and reopens automatically once the store is
-  released.
+  origin, and the native store through the isolate name server shared by
+  every Flutter engine of the process, such as one started in the background
+  for a home screen widget; a second claimant fails with
+  `LocalStoreInUseException` before any sync connector starts, and
+  `AccountEntityGraphSession` publishes `AccountEntityGraphStoreInUse` and
+  reopens automatically once the store is released.
 - Splits the local schema fingerprint from the remote one in `nodus.lock`, so a
   change confined to the remote schema no longer bumps the device database
   version.

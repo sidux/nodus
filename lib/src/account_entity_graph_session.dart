@@ -94,7 +94,8 @@ final class AccountEntityGraphReady<G, A>
 }
 
 /// The account's local store is owned by another live entity graph, such as
-/// the same application open in another browser tab.
+/// the same application open in another browser tab, or a background engine
+/// of the same application process.
 ///
 /// No graph is open. [AccountEntityGraphSession.takeOverStore] asks the other
 /// owner to let the store go. Unless [handedOver], the session also opens one

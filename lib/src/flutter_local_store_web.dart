@@ -8,6 +8,7 @@ import 'package:nodus/nodus.dart';
 import 'package:web/web.dart' as web;
 
 import '../nodus_sqlite.dart';
+import 'release_claim_on_close.dart';
 
 /// Opens one browser-persisted SQLite database per account.
 ///
@@ -35,7 +36,7 @@ Future<QueryExecutor> openApplicationSupportNodusStore({
       driftWorkerUri: _driftWorkerUri,
       localSetup: installNodusSqlFunctions,
     );
-    return result.resolvedExecutor.interceptWith(_ReleaseOnClose(release));
+    return result.resolvedExecutor.interceptWith(ReleaseClaimOnClose(release));
   } catch (_) {
     release();
     rethrow;
@@ -123,18 +124,3 @@ void _requestRelease(String lockName) {
 /// waiter itself.
 Future<void> _whenReleased(web.LockManager locks, String lockName) =>
     locks.request(lockName, ((web.Lock? _) {}).toJS).toDart.then((_) {});
-
-final class _ReleaseOnClose extends QueryInterceptor {
-  _ReleaseOnClose(this._release);
-
-  final void Function() _release;
-
-  @override
-  Future<void> close(QueryExecutor inner) async {
-    try {
-      await inner.close();
-    } finally {
-      _release();
-    }
-  }
-}

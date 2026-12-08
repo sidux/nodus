@@ -37,6 +37,10 @@ abstract interface class NodusLocalStore {
 
 /// Default Flutter storage: one background SQLite database per account, or a
 /// browser-persisted WebAssembly SQLite database per account on the web.
+///
+/// Each store is claimed by one live graph at a time, across the browser
+/// tabs of an origin or the Flutter engines of a process; another opener
+/// gets [LocalStoreInUseException].
 final class ApplicationSupportNodusLocalStore implements NodusLocalStore {
   const ApplicationSupportNodusLocalStore();
 

@@ -2358,12 +2358,19 @@ within one process: browser tabs and workers of one origin share one store per
 account, and so may several processes sharing a file. The local-store opener
 claims the store before opening it and releases the claim when its executor
 closes; the default browser opener holds an exclusive Web Lock named after the
-store. A second claimant receives `LocalStoreInUseException`, which exposes
-when the current owner releases the store and how to ask it to. The opener
-reads the opening session's `LocalStoreReleaseRequests` handler while it
-claims the store and routes other runtimes' requests to it (in the browser,
-over a `BroadcastChannel` named after the lock); release is always the owner
-closing its own graph, never a claimant stealing the store. The application
+store, and the default native opener registers a port named after the store
+file with the isolate name server shared by every Flutter engine of the
+process, including engines started in the background for widgets, push
+messages, or scheduled tasks. A second claimant receives
+`LocalStoreInUseException`, which exposes when the current owner releases the
+store and how to ask it to. The opener reads the opening session's
+`LocalStoreReleaseRequests` handler while it claims the store and routes other
+runtimes' requests to it (in the browser, over a `BroadcastChannel` named
+after the lock; natively, over the registered port); release is always the
+owner closing its own graph, never a claimant stealing the store. A native
+registration whose owner does not answer within a bounded wait is treated as
+left by an isolate that ended without closing its graph, and the claimant
+replaces it. The application
 presents that store-in-use state, such as "open in another tab" with an
 action to use it here, and offers no entity data until it owns the store. Keeping several live graphs coherent by broadcasting
 committed changes and reloading projections is forbidden: identity maps,

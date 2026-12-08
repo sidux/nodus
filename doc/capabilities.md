@@ -670,7 +670,7 @@ TasksExampleEntityGraphScope(session: session, child: app);
 | `AccountEntityGraphSignedOut` | No account. |
 | `AccountEntityGraphOpening` | Opening the account's graph. |
 | `AccountEntityGraphReady` | Ready; carries `accountId` and `entityGraph`. |
-| `AccountEntityGraphStoreInUse` | Another live graph (for example another browser tab) owns this account's database. `session.takeOverStore()` asks that owner to close its graph. The session reopens automatically when the store is released, unless `handedOver`: it closed its own graph for another owner and reopens only on `takeOverStore()`. `releaseRequested` stays set while the owner has not answered, such as one running an older build. |
+| `AccountEntityGraphStoreInUse` | Another live graph (for example another browser tab, or a background engine of the same app) owns this account's database. `session.takeOverStore()` asks that owner to close its graph. The session reopens automatically when the store is released, unless `handedOver`: it closed its own graph for another owner and reopens only on `takeOverStore()`. `releaseRequested` stays set while the owner has not answered, such as one running an older build. |
 | `AccountEntityGraphFailure` | Opening failed. Its `error` is `LocalStoreNewerThanAppException` when a newer build already migrated the store, for example from another browser tab: reload into the newer build. |
 
 The scope rebuilds only on these transitions, never on entity changes. Also
@@ -679,10 +679,24 @@ generated: `context.tasksExampleEntityGraphReady` (nullable),
 `context.withReadyTasksExampleEntityGraph((entityGraph) async { ... })`, which
 keeps the graph open for the duration of an operation.
 
-A database belongs to one live graph at a time, across processes and browser
-tabs. A second opener gets `LocalStoreInUseException`. After deleting an
-account, close its graph and call
-`TasksExampleEntityGraph.eraseLocalStore(accountId: ...)`.
+A database belongs to one live graph at a time. The default store claims it
+before opening and releases it when the graph closes; a second opener gets
+`LocalStoreInUseException`:
+
+- On the web, every tab and worker of the origin claims it through an
+  exclusive Web Lock.
+- On Android, iOS, and desktop, every Flutter engine of the app's process
+  claims it through the isolate name server the engines share, so a
+  background engine (a home screen widget, a push message, a scheduled task)
+  never opens a second graph beside the app's. A claim left by an isolate
+  that ended without closing its graph, such as before a hot restart, is
+  taken over once its owner has not answered for two seconds. Another
+  process cannot see the claim.
+
+After deleting an account, close its graph and call
+`TasksExampleEntityGraph.eraseLocalStore(accountId: ...)`. On native
+platforms it claims the store too, so it throws `LocalStoreInUseException`
+rather than delete files another graph still has open.
 
 The graph's injected clock is available as `entityGraph.nowUtc()`, so
 application code and tests share one time source.
