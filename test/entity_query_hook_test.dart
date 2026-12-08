@@ -468,6 +468,95 @@ void main() {
     expect(lists.last.state.value, isA<EntityQueryDisposed<int>>());
   });
 
+  testWidgets('Given a list hook that loads every page, When its selection '
+      'changes, Then it shows the previous results until the new ones have '
+      'all loaded, never a part of them', (tester) async {
+    final invalidations =
+        StreamController<EntityProjectionChange<int>>.broadcast(sync: true);
+    addTearDown(invalidations.close);
+    final laterPages = Completer<void>();
+    final third = Completer<void>();
+    final cache = LocalEntityQueryCache<int>.database(
+      loader: (spec, {required after, required limit}) async {
+        // The page size stands in for a filter: 10 selects odd values, 1
+        // even ones a page at a time, of which only the first loads until
+        // released, and 2 the values above 6, once released.
+        final values = switch (spec.pageSize) {
+          10 => const [1, 3],
+          1 => const [2, 4, 6],
+          _ => const [7, 9],
+        };
+        final offset = (after as _OffsetCursor?)?.offset ?? 0;
+        if (spec.pageSize == 1 && offset > 0) await laterPages.future;
+        if (spec.pageSize == 2) await third.future;
+        final items = values.skip(offset).take(limit).toList(growable: false);
+        final nextOffset = offset + items.length;
+        return EntityQueryPage(
+          items: items,
+          hasMore: nextOffset < values.length,
+          nextCursor: _OffsetCursor(nextOffset),
+        );
+      },
+      invalidations: invalidations.stream,
+    );
+    addTearDown(cache.dispose);
+    final filter = ValueNotifier(10);
+    addTearDown(filter.dispose);
+    final lists = <_IntList>[];
+    late ObservedEntityQuery<int> observed;
+
+    await tester.pumpWidget(
+      ValueListenableBuilder<int>(
+        valueListenable: filter,
+        builder: (_, pageSize, _) => HookBuilder(
+          builder: (_) {
+            observed = useObservedEntityList(
+              () {
+                final list = _IntList(
+                  cache.acquire(EntityQuerySpec<int>(pageSize: pageSize)),
+                );
+                lists.add(list);
+                return list;
+              },
+              keys: [pageSize],
+              loadAllPages: true,
+            );
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(observed.state.items, [1, 3]);
+
+    filter.value = 1;
+    await tester.pumpAndSettle();
+
+    expect(lists[1].state.value.items, [2]);
+    expect(observed.state, isA<EntityQueryStaleData<int>>());
+    expect(observed.state.items, [1, 3]);
+
+    filter.value = 2;
+    await tester.pumpAndSettle();
+
+    expect(observed.state, isA<EntityQueryStaleData<int>>());
+    expect(observed.state.items, [1, 3]);
+    expect(lists[1].state.value, isA<EntityQueryDisposed<int>>());
+
+    filter.value = 1;
+    await tester.pumpAndSettle();
+    laterPages.complete();
+    await tester.pumpAndSettle();
+
+    expect(observed.state, isA<EntityQueryData<int>>());
+    expect(observed.state.items, [2, 4, 6]);
+    expect(lists.first.state.value, isA<EntityQueryDisposed<int>>());
+
+    third.complete();
+    await tester.pumpWidget(const SizedBox());
+    expect(lists.last.state.value, isA<EntityQueryDisposed<int>>());
+  });
+
   testWidgets('complete query hooks exhaust every cached page', (tester) async {
     final invalidations =
         StreamController<EntityProjectionChange<int>>.broadcast(sync: true);

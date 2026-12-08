@@ -611,6 +611,8 @@ ObservedEntityQuery<E> useObservedEntityQuery<E>(
 /// When [keys] change, such as for a new filter, the previous list stays
 /// leased and is presented as refreshing data until its replacement settles,
 /// so the screen never falls back to its first-load placeholder in between.
+/// With [loadAllPages], the replacement settles once its last page has
+/// loaded, so its results never show page by page.
 ObservedEntityQuery<E> useObservedEntityList<E>(
   EntityList<E> Function() acquire, {
   List<Object?> keys = const [],
@@ -619,11 +621,18 @@ ObservedEntityQuery<E> useObservedEntityList<E>(
   final list = useMemoized(acquire, keys);
   final shown = useRef<EntityList<E>?>(null);
   final replaced = useRef<EntityList<E>?>(null);
+  bool loading(EntityQueryState<E> state) =>
+      state is EntityQueryInitialLoading<E> ||
+      (loadAllPages && state.hasMore && state is! EntityQueryFailure<E>);
   if (!identical(shown.value, list)) {
     final previous = shown.value;
     shown.value = list;
     if (previous != null) {
-      if (previous.query.state.value is EntityQueryInitialLoading<E>) {
+      final state = previous.query.state.value;
+      // A list still loading in place of a replaced one was never shown, so
+      // the replaced one goes on standing in for it.
+      if (state is EntityQueryInitialLoading<E> ||
+          (replaced.value != null && loading(state))) {
         _releaseAfterFrame(previous);
       } else {
         if (replaced.value case final older?) _releaseAfterFrame(older);
@@ -642,7 +651,7 @@ ObservedEntityQuery<E> useObservedEntityList<E>(
   final observed = _useObservedEntityQuery(list.query);
   final previous = replaced.value;
   if (previous == null) return observed;
-  if (observed.state is! EntityQueryInitialLoading<E>) {
+  if (!loading(observed.state)) {
     replaced.value = null;
     _releaseAfterFrame(previous);
     return observed;
