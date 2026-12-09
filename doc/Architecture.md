@@ -708,8 +708,9 @@ reflection or discovery.
 A generated action is an abstract `Future<void>` method annotated with
 `@Action`. Each required parameter MUST match a writable persisted field by
 exact name and compatible type; an explicit `ActionValue` may instead
-provide a typed literal, injected clock value, clear operation, or the result of
-a named handwritten pure value method. An optional guard names a handwritten
+provide a typed literal, injected clock value, the acting account, clear
+operation, or the result of a named handwritten pure value method. An optional
+guard names a handwritten
 pure boolean or invariant method. Every referenced signature and return type is
 validated at generation time.
 
@@ -1636,6 +1637,17 @@ and the agent tool takes the same `comment`. `routeToCheck` sends an agent's
 action whose edge waits for an accepted checker (`relationshipBlockedBy`) to
 that checker instead of refusing it: the tool takes the declared action and
 adds one pending request.
+
+`ActionValue.actor(#field)` sets a reference to an identity-owned entity,
+such as the account's public profile, to the signed-in account taking the
+action, so a row says who acts on it, such as who runs a shared task's
+clock, rather than inferring it from ownership. The target accepts only the
+authenticated account and the agent tool uses the account it acts for; like
+`clockNow`, a nullable field keeps the account already there until an action
+clears it. The local reference check accepts the signed-in account there
+before its identity row reaches the device, since the target provisions it.
+When the field is newer than a retained protocol, the target's upcast gives
+an older client's matching action the same value.
 
 A String field's `reserved` values are refused by every backend, ignoring
 case and surrounding whitespace, while its `reservedUnless` field is unset.

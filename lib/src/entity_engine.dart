@@ -798,6 +798,12 @@ final class ActionDefinition {
   bool matches(JsonMap patch, JsonMap existing) =>
       fieldNames.every(patch.containsKey) &&
       assignments.every((assignment) => assignment.matches(patch, existing));
+
+  bool assignsActor(String fieldName) => assignments.any(
+    (assignment) =>
+        assignment.kind == ActionValueKind.actor &&
+        assignment.fieldName == fieldName,
+  );
 }
 
 final class ActionAssignment {
@@ -814,6 +820,11 @@ final class ActionAssignment {
       kind = ActionValueKind.clear,
       firstWriteOnly = false;
 
+  /// The signed-in account; the server checks which account it is.
+  const ActionAssignment.actor(this.fieldName, {this.firstWriteOnly = false})
+    : value = null,
+      kind = ActionValueKind.actor;
+
   final String fieldName;
   final Object? value;
   final ActionValueKind kind;
@@ -821,7 +832,7 @@ final class ActionAssignment {
 
   bool matches(JsonMap patch, JsonMap existing) => switch (kind) {
     ActionValueKind.literal => entityValuesEqual(patch[fieldName], value),
-    ActionValueKind.clockNow =>
+    ActionValueKind.clockNow || ActionValueKind.actor =>
       patch[fieldName] != null &&
           (!firstWriteOnly ||
               existing[fieldName] == null ||
@@ -4410,8 +4421,8 @@ final class LocalEntityEngine<E, T extends TypedGeneratedEntityRecord<E>>
 
   /// [patch], queued on a convergent create, as it applies on top of
   /// [current], the server's row with the work queued before it: values that
-  /// yield are dropped and a first-write-only time keeps the one already
-  /// set. Null when what is left no longer matches a declared action.
+  /// yield are dropped and a first-write-only time or actor keeps the one
+  /// already set. Null when what is left no longer matches a declared action.
   JsonMap? _convergedPatch(JsonMap patch, JsonMap current) {
     final actionPolicy = switch (descriptor) {
       final ActionPolicyProvider provider => provider.actionPolicy,
@@ -4420,9 +4431,7 @@ final class LocalEntityEngine<E, T extends TypedGeneratedEntityRecord<E>>
     final firstWriteOnly = {
       for (final action in actionPolicy?.actions ?? const <ActionDefinition>[])
         for (final assignment in action.assignments)
-          if (assignment.kind == ActionValueKind.clockNow &&
-              assignment.firstWriteOnly)
-            assignment.fieldName,
+          if (assignment.firstWriteOnly) assignment.fieldName,
     };
     final converged = JsonMap.of(patch);
     for (final field in descriptor.fields) {
@@ -5907,6 +5916,10 @@ final class LocalEntityGraphCoordinator
     _ErasedLocalEntityEngine engine,
     LocalEntityMutation mutation,
   ) async {
+    final actionPolicy = switch (engine.descriptor) {
+      ActionPolicyProvider provider => provider.actionPolicy,
+      _ => null,
+    };
     for (final field in engine.descriptor.fields) {
       final reference = field.reference;
       if (reference == null || !mutation.patch.containsKey(field.name)) {
@@ -5920,6 +5933,15 @@ final class LocalEntityGraphCoordinator
           field: field.name,
           message: 'Reference IDs must use canonical UUID strings.',
         );
+      }
+      // The acting account's own identity row exists on the server, which
+      // accepts no other account here, even before this device pulls it.
+      if (targetId == authenticatedPrincipalId &&
+          (actionPolicy?.actions.any(
+                (action) => action.assignsActor(field.name),
+              ) ??
+              false)) {
+        continue;
       }
       final target = _engineFor(reference.targetEntityType);
       final exists = await database

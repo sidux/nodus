@@ -273,7 +273,7 @@ enum AuthenticatedReadSync { inferred, onDemand, graph }
 
 enum SyncCommandValue { parameter, clockNow, clear }
 
-enum ActionValueKind { literal, clockNow, clear }
+enum ActionValueKind { literal, clockNow, clear, actor }
 
 /// The only delete behaviors supported consistently by Drift and PostgreSQL.
 enum ReferenceDeleteAction { restrict, cascade, setNull }
@@ -1102,6 +1102,14 @@ final class ActionValue {
   const ActionValue.clear(this.field)
     : value = null,
       kind = ActionValueKind.clear;
+
+  /// The signed-in account taking the action, for a reference to an
+  /// identity-owned entity such as the account's public profile. The server
+  /// accepts only the account it authenticates. Like [ActionValue.clockNow],
+  /// a nullable field keeps the account already there until it is cleared.
+  const ActionValue.actor(this.field)
+    : value = null,
+      kind = ActionValueKind.actor;
 
   final Symbol field;
   final Object? value;

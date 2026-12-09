@@ -3838,6 +3838,10 @@ String _actionValidationSql(EntitySpec spec) {
               ActionValueKind.clockNow =>
                 "$source <> 'null'::jsonb${field.nullable ? ' and (current_row.${field.columnName} is null or current_row.${field.columnName} is not distinct from (${_jsonCast(source, field)}))' : ''}",
               ActionValueKind.clear => "$source = 'null'::jsonb",
+              // Only the authenticated account, or the one already there.
+              ActionValueKind.actor =>
+                "$source <> 'null'::jsonb and "
+                    "${field.nullable ? '((current_row.${field.columnName} is null and (${_jsonCast(source, field)}) = auth.uid()) or current_row.${field.columnName} is not distinct from (${_jsonCast(source, field)}))' : '(${_jsonCast(source, field)}) = auth.uid()'}",
             });
           }
           return '(${conditions.join(' and ')})';
@@ -3941,7 +3945,94 @@ String principalByIdExpression(
     'public.${targetEditorFunction(spec.tableName)}($idExpression)',
 };
 
+/// For a patch from before [version] that takes a declared action giving a
+/// field introduced at [version] a fixed value, the value the action gives
+/// it, so an older client's action still has its declared shape. The most
+/// specific action, the one with the most fields, decides.
+List<String> _upcastActionValuesSql(EntitySpec spec, int version) {
+  bool retained(String name) =>
+      spec.fields
+          .singleWhere((field) => field.name == name)
+          .sinceProtocolVersion <
+      version;
+  final lines = <String>[];
+  for (final field in spec.fields.where(
+    (field) => field.sinceProtocolVersion == version,
+  )) {
+    final candidates =
+        [
+          for (final action in spec.guardedActions)
+            for (final assignment in action.assignments)
+              if (assignment.fieldName == field.name &&
+                  assignment.kind != ActionValueKind.clockNow &&
+                  action.targetFields.any(retained))
+                (action: action, assignment: assignment),
+        ]..sort(
+          (left, right) => right.action.targetFields.length.compareTo(
+            left.action.targetFields.length,
+          ),
+        );
+    if (candidates.isEmpty) continue;
+    final branches = <String>[];
+    for (final (:action, :assignment) in candidates) {
+      final keys = action.targetFields
+          .where(retained)
+          .map((name) => "'$name'")
+          .join(', ');
+      final conditions = ["(p_operation -> 'patch') ?& array[$keys]::text[]"];
+      for (final other in action.assignments.where(
+        (other) => retained(other.fieldName),
+      )) {
+        final otherField = spec.fields.singleWhere(
+          (candidate) => candidate.name == other.fieldName,
+        );
+        final source = "p_operation -> 'patch' -> '${otherField.name}'";
+        conditions.add(switch (other.kind) {
+          ActionValueKind.literal =>
+            '(${_jsonCast(source, otherField)}) is not distinct from '
+                '${_sqlLiteral(otherField.isEnum ? snakeCase(other.literal! as String) : other.literal)}',
+          ActionValueKind.clockNow ||
+          ActionValueKind.actor => "$source <> 'null'::jsonb",
+          ActionValueKind.clear => "$source = 'null'::jsonb",
+        });
+      }
+      final value = switch (assignment.kind) {
+        ActionValueKind.literal => _jsonbLiteral(
+          field.isEnum
+              ? snakeCase(assignment.literal! as String)
+              : assignment.literal,
+        ),
+        ActionValueKind.actor => 'to_jsonb(auth.uid())',
+        ActionValueKind.clear => "'null'::jsonb",
+        ActionValueKind.clockNow => throw StateError('Not a fixed value.'),
+      };
+      branches.add(
+        "      ${branches.isEmpty ? 'if' : 'elsif'} ${conditions.join(' and ')} then\n"
+        "        p_operation := jsonb_set(p_operation, '{patch,${field.name}}', "
+        '$value, true);',
+      );
+    }
+    lines
+      ..add(
+        "    if p_operation ->> 'operation' = 'patch' and not "
+        "((p_operation -> 'patch') ? '${field.name}') then",
+      )
+      ..addAll(branches)
+      ..add('      end if;')
+      ..add('    end if;');
+  }
+  return lines;
+}
+
 void _emitProtocolUpcaster(StringBuffer buffer, EntitySpec spec) {
+  final actionValues = {
+    for (var version = 2; version <= spec.protocolVersion; version++)
+      version: _upcastActionValuesSql(spec, version),
+  };
+  // The acting account is read from the session, so the upcast is stable.
+  final readsActor = actionValues.values.any(
+    (lines) => lines.any((line) => line.contains('auth.uid()')),
+  );
   buffer
     ..writeln()
     ..writeln(
@@ -3950,7 +4041,7 @@ void _emitProtocolUpcaster(StringBuffer buffer, EntitySpec spec) {
     )
     ..writeln('returns jsonb')
     ..writeln('language plpgsql')
-    ..writeln('immutable')
+    ..writeln(readsActor ? 'stable' : 'immutable')
     ..writeln("set search_path = ''")
     ..writeln('as \$\$')
     ..writeln('declare')
@@ -4009,6 +4100,7 @@ void _emitProtocolUpcaster(StringBuffer buffer, EntitySpec spec) {
           ..writeln('    end if;');
       }
     }
+    actionValues[version]!.forEach(buffer.writeln);
     buffer
       ..writeln(
         "    p_operation := jsonb_set(p_operation, '{protocolVersion}', "

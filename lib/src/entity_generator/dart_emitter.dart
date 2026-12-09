@@ -663,6 +663,10 @@ void _emitDescriptor(StringBuffer buffer, EntitySpec spec) {
           ActionValueKind.clear =>
             'ActionAssignment.clear('
                 '${_dartLiteral(field.name)})',
+          ActionValueKind.actor =>
+            'ActionAssignment.actor('
+                '${_dartLiteral(field.name)}'
+                '${field.nullable ? ', firstWriteOnly: true' : ''})',
         };
         buffer.writeln('          $constructor,');
       }
@@ -2834,7 +2838,17 @@ String _actionAssignmentExpression(
         ? 'old${field.capitalizedName} ?? _generatedActionTime'
         : '_generatedActionTime',
   ActionValueKind.clear => 'null',
+  ActionValueKind.actor =>
+    field.nullable
+        ? 'old${field.capitalizedName} ?? '
+              '(${_actionActorExpression(field)})'
+        : '(${_actionActorExpression(field)})!',
 };
+
+/// The signed-in account as [field]'s reference, or null without one.
+String _actionActorExpression(FieldSpec field) =>
+    'switch (_mutationSink.authenticatedPrincipalId) '
+    '{ final id? => ${field.dartType.replaceAll('?', '')}(id), null => null }';
 
 String _normalizedEntityValueExpression(FieldSpec field, String source) {
   if (field.normalization != FieldNormalization.none) {

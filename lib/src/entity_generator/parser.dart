@@ -5029,6 +5029,7 @@ List<ActionSpec> _parseActions(
         ),
         ActionValueKind.clockNow => _validateActionClock(field, method),
         ActionValueKind.clear => _validateActionClear(field, method),
+        ActionValueKind.actor => _validateActionActor(field, method),
       };
       assignments.add(
         ActionAssignmentSpec(
@@ -5334,6 +5335,19 @@ Object? _validateActionClock(FieldSpec field, Element element) {
   if (field.dartType.replaceAll('?', '') != 'DateTime') {
     throw InvalidGenerationSourceError(
       'ActionValue.clockNow requires a DateTime field.',
+      element: element,
+    );
+  }
+  return null;
+}
+
+Object? _validateActionActor(FieldSpec field, Element element) {
+  final reference = field.reference;
+  if (reference == null ||
+      reference.targetOwnerColumnName != EntityConventions.idColumnName) {
+    throw InvalidGenerationSourceError(
+      'ActionValue.actor requires a reference to an identity-owned entity, '
+      'whose id is the account id.',
       element: element,
     );
   }

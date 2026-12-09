@@ -1460,6 +1460,113 @@ final class Account {}
     );
   });
 
+  test('an actor action records the signed-in account, which the database '
+      'checks and fills in for older apps', () async {
+    const account = r'''
+import 'package:nodus/nodus.dart';
+
+@Entity(cardinality: Cardinality.bounded, ownership: Ownership.identity)
+abstract class Account implements OwnedBy<Account, Account> {
+  @Persisted(defaultValue: 'UTC')
+  abstract final String timezone;
+}
+''';
+    const source = r'''
+import 'package:nodus/nodus.dart';
+
+import 'account.dart';
+
+@Entity(cardinality: Cardinality.bounded)
+abstract class Chore implements OwnedBy<Chore, Account> {
+  abstract final DateTime? startedAt;
+
+  @Persisted(sinceProtocolVersion: 2)
+  @Reference(onDelete: ReferenceDeleteAction.setNull)
+  abstract final LocalId<Account>? startedById;
+
+  @Action(values: [
+    ActionValue.clockNow(#startedAt),
+    ActionValue.actor(#startedById),
+  ])
+  Future<void> start();
+
+  @Action(values: [
+    ActionValue.clear(#startedAt),
+    ActionValue.clear(#startedById),
+  ])
+  Future<void> pause();
+}
+''';
+
+    final sources = {
+      ..._sources(source, fileName: 'chore.dart'),
+      'nodus|lib/account.dart': account,
+    };
+
+    await testBuilder(
+      localEntityBuilder(BuilderOptions.empty),
+      sources,
+      rootPackage: 'nodus',
+      outputs: {
+        'nodus|lib/account.entity.g.dart': decodedMatches(anything),
+        'nodus|lib/chore.entity.g.dart': decodedMatches(
+          allOf([
+            contains(
+              "ActionAssignment.actor('startedById', firstWriteOnly: true)",
+            ),
+            // It keeps who already runs it, else takes the signed-in account.
+            contains(
+              'oldStartedById ??\n'
+              '        (switch (_mutationSink.authenticatedPrincipalId) {\n'
+              '          final id? => LocalId<Account>(id),',
+            ),
+          ]),
+        ),
+      },
+    );
+
+    await testBuilder(
+      inferredEntityGraphBuilder(BuilderOptions.empty),
+      sources,
+      rootPackage: 'nodus',
+      outputs: {
+        'nodus|lib/nodus.g.dart': decodedMatches(anything),
+        'nodus|lib/src/generated/nodus.explain.g.json': decodedMatches(
+          anything,
+        ),
+        'nodus|test/nodus_test_harness.g.dart': decodedMatches(anything),
+        'nodus|lib/src/generated/nodus.runtime.g.dart': decodedMatches(
+          anything,
+        ),
+        'nodus|supabase/nodus/schema.sql': decodedMatches(
+          allOf([
+            // A client may name only itself, or keep who already runs it.
+            contains(
+              "(current_row.started_by_id is null and "
+              "((p_patch -> 'startedById' #>> '{}')::uuid) = auth.uid())",
+            ),
+            // An older app's start and pause still take their shape.
+            contains(
+              'create or replace function public.upcast_chores_operation('
+              'p_operation jsonb)\n'
+              'returns jsonb\n'
+              'language plpgsql\n'
+              'stable',
+            ),
+            contains(
+              "jsonb_set(p_operation, '{patch,startedById}', "
+              'to_jsonb(auth.uid()), true)',
+            ),
+            contains(
+              "jsonb_set(p_operation, '{patch,startedById}', "
+              "'null'::jsonb, true)",
+            ),
+          ]),
+        ),
+      },
+    );
+  });
+
   test('rejects unsafe or ambiguous entity actions', () async {
     final cases = <(String, String)>[
       (
@@ -1485,6 +1592,10 @@ final class Account {}
       (
         'abstract final String title;\n  @Action(values: [ActionValue.clear(#title)])\n  Future<void> clearTitle();',
         'clear requires a nullable field',
+      ),
+      (
+        'abstract final String? title;\n  @Action(values: [ActionValue.actor(#title)])\n  Future<void> claim();',
+        'actor requires a reference to an identity-owned entity',
       ),
       (
         '@Persisted(defaultValue: GoalStatus.active)\n  abstract final GoalStatus status;\n  @Action(values: [ActionValue(#status, OtherStatus.completed)])\n  Future<void> complete();',

@@ -1836,6 +1836,7 @@ end;
           ActionValueKind.literal => _jsonLiteral(fields[assignment.fieldName]!.isEnum && assignment.literal is String ? snakeCase(assignment.literal! as String) : assignment.literal),
           ActionValueKind.clockNow => 'public.agent_now()',
           ActionValueKind.clear => "'null'::jsonb",
+          ActionValueKind.actor => 'to_jsonb(auth.uid())',
         }}",
     ];
   }
