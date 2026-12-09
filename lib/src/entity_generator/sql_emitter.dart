@@ -283,6 +283,7 @@ String emitSupabaseSql(
 
   _emitCollaborationTable(buffer, spec);
   _emitAccessReferenceFunction(buffer, spec);
+  _emitTargetEditorFunction(buffer, spec);
   _emitRelationshipAccessPlaceholders(buffer, spec);
   _emitRls(buffer, spec, activitySource: activitySource);
   _emitSyncInfrastructure(
@@ -617,6 +618,35 @@ void _emitParticipantFunction(StringBuffer buffer, EntitySpec spec) {
     );
 }
 
+/// `is_<table>_target_editor`: whether the caller edits, without owning, the
+/// target of the membership row named by its id.
+void _emitTargetEditorFunction(StringBuffer buffer, EntitySpec spec) {
+  final target = spec.editorTargetField;
+  if (target == null) return;
+  final name = targetEditorFunction(spec.tableName);
+  final editor = targetEditorByIdExpression(
+    target.reference!,
+    'entity.${target.columnName}',
+  );
+  buffer
+    ..writeln()
+    ..writeln('create or replace function public.$name(p_id uuid)')
+    ..writeln('returns boolean language sql stable security definer')
+    ..writeln("set search_path = '' as \$\$")
+    ..writeln(
+      '  select exists (select 1 from public.${spec.tableName} entity '
+      'where entity.${spec.idField.columnName} = p_id and ($editor));',
+    )
+    ..writeln('\$\$;')
+    ..writeln(
+      'revoke all on function public.$name(uuid) from $supabaseApiRoles;',
+    )
+    ..writeln('grant execute on function public.$name(uuid) to authenticated;');
+}
+
+String targetEditorFunction(String tableName) =>
+    'is_${tableName}_target_editor';
+
 void _emitAccessReferenceFunction(StringBuffer buffer, EntitySpec spec) {
   if (spec.accessReferenceFields.isEmpty) return;
   _emitAccessReferenceFunctionNamed(
@@ -858,6 +888,7 @@ int _rlsPrincipalCost(RlsPrincipal principal) => switch (principal) {
   RlsPrincipal.collaborator => 3,
   RlsPrincipal.reference => 4,
   RlsPrincipal.relationship => 5,
+  RlsPrincipal.editor => 3,
 };
 
 String _guardRlsWithReferenceAccess(
@@ -920,6 +951,10 @@ String _principalExpression(
       spec.tableName,
       operation,
       '${spec.tableName}.${spec.idField.columnName}',
+    ),
+    RlsPrincipal.editor => targetEditorByIdExpression(
+      spec.editorTargetField!.reference!,
+      '${spec.tableName}.${spec.editorTargetField!.columnName}',
     ),
   };
 }
@@ -1049,6 +1084,29 @@ String _targetReadableByIdExpression(
   return expressions.isEmpty ? 'false' : expressions.join(' or ');
 }
 
+/// Whether the caller edits the target [idExpression] names without owning
+/// it: as a member with edit permission, or through a relationship.
+String targetEditorByIdExpression(
+  ReferenceSpec reference,
+  String idExpression,
+) {
+  final expressions = [
+    if (reference.targetCollaboration?.separatesEditors ?? false)
+      'public.is_${reference.targetTableName}_editor($idExpression)',
+    if (reference.targetRelationshipAccessOperations.contains(
+      RlsOperation.update,
+    ))
+      'public.is_${reference.targetTableName}_relationship_update('
+          '$idExpression)',
+  ];
+  if (expressions.isEmpty) {
+    throw StateError(
+      '${reference.targetClassName} has no editors besides its owner.',
+    );
+  }
+  return expressions.join(' or ');
+}
+
 String? _ownershipReferenceExpression(
   EntitySpec spec, {
   required String Function(FieldSpec field) idFor,
@@ -1107,6 +1165,8 @@ String _targetPrincipalByIdExpression(
   RlsPrincipal.authenticated =>
     'exists (select 1 from public.${reference.targetTableName} target '
         'where target.${EntityConventions.idColumnName} = $idExpression)',
+  RlsPrincipal.editor =>
+    'public.${targetEditorFunction(reference.targetTableName)}($idExpression)',
 };
 
 String _collaborationExpression(EntitySpec spec, {required bool write}) {
@@ -1208,6 +1268,10 @@ String _createAuthorizationExpression(
           RlsPrincipal.reference => _referenceInsertExpression(
             spec,
             idFor: (field) => "($patchExpression ->> '${field.name}')::uuid",
+          ),
+          RlsPrincipal.editor => targetEditorByIdExpression(
+            spec.editorTargetField!.reference!,
+            "($patchExpression ->> '${spec.editorTargetField!.name}')::uuid",
           ),
         },
       )
@@ -1982,7 +2046,7 @@ String _relationshipReplaceCommandSql(
   final source = collection.sourceEntity;
   final target = collection.targetEntity;
   final relationship = collection.relationship;
-  final sourceField = relationship.ownerReference;
+  final sourceField = relationship.sourceReference;
   final targetField = relationship.targetReference;
   final activeField = relationship.activeField;
   final deletedAt = spec.deletedAtField!;
@@ -1992,6 +2056,11 @@ String _relationshipReplaceCommandSql(
   final version = spec.serverVersionField;
   final rank = spec.orderRankField;
   final ordered = collection.linkEntity.hasOrderedCapability;
+  // A personal relationship replaces the caller's own links alone.
+  final personal = relationship.personal;
+  final mine = personal
+      ? '\n      and member.${owner.columnName} = auth.uid()'
+      : '';
   final memberOrder = ordered
       ? 'member.${rank!.columnName}, member.${id.columnName}'
       : 'member.${id.columnName}';
@@ -2002,7 +2071,7 @@ String _relationshipReplaceCommandSql(
     where member.${sourceField.columnName} =
       (current_operation -> 'patch' ->> 'sourceId')::uuid
       and member.${activeField.columnName}
-      and member.${deletedAt.columnName} is null
+      and member.${deletedAt.columnName} is null$mine
   ), array[]::uuid[]) <> array(
     select value::uuid
     from jsonb_array_elements_text(
@@ -2016,7 +2085,7 @@ String _relationshipReplaceCommandSql(
       where member.${sourceField.columnName} =
         (current_operation -> 'patch' ->> 'sourceId')::uuid
         and member.${activeField.columnName}
-        and member.${deletedAt.columnName} is null
+        and member.${deletedAt.columnName} is null$mine
     ), base_members as (
       select value::uuid as link_id
       from jsonb_array_elements_text(
@@ -2058,9 +2127,12 @@ String _relationshipReplaceCommandSql(
     if (rank != null) rank.columnName,
     version.columnName,
   ];
+  final linkOwner = personal
+      ? 'auth.uid()'
+      : 'source.${source.ownerField.columnName}';
   final insertValues = <String>[
     'requested.link_id',
-    'source.${source.ownerField.columnName}',
+    linkOwner,
     sourceId,
     'requested.target_id',
     'true',
@@ -2070,7 +2142,7 @@ String _relationshipReplaceCommandSql(
   final createPatch =
       '''jsonb_build_object(
           '${id.name}', requested.link_id::text,
-          '${owner.name}', source.${source.ownerField.columnName}::text,
+          '${owner.name}', $linkOwner::text,
           '${sourceField.name}', $sourceId::text,
           '${targetField.name}', requested.target_id::text,
           '${activeField.name}', true
@@ -2081,6 +2153,37 @@ String _relationshipReplaceCommandSql(
     RlsOperation.update,
     'member.${id.columnName}',
   );
+  // Whoever reads the source links their own rows to targets they read.
+  final personalAccess = !personal
+      ? ''
+      : '''
+
+if not (${_targetReadableByIdExpression(sourceField.reference!, sourceId)}) or exists (
+  with $requestedCte
+  select 1 from requested
+  where not (${_targetReadableByIdExpression(targetField.reference!, 'requested.target_id')})
+     or exists (
+       select 1 from public.${spec.tableName} other
+       where other.${sourceField.columnName} = $sourceId
+         and other.${targetField.columnName} = requested.target_id
+         and other.${owner.columnName} <> auth.uid()
+     )
+) then
+  raise exception 'Relationship access denied' using errcode = '42501';
+end if;''';
+  final allowedKeys = [
+    "'sourceId', 'baseActiveLinkIds', 'activeMembers'",
+    if (personal) "'${owner.name}'",
+  ].join(', ');
+  final ownerCheck = !personal
+      ? ''
+      : '''
+
+if (current_operation -> 'patch') ? '${owner.name}'
+   and (current_operation -> 'patch' ->> '${owner.name}')::uuid
+     is distinct from auth.uid() then
+  raise exception 'Relationship access denied' using errcode = '42501';
+end if;''';
   final orderScopeSql = !ordered
       ? ''
       : '''
@@ -2096,7 +2199,7 @@ returning scope.version into current_order_scope_version;''';
   return '''
 if exists (
   select 1 from jsonb_object_keys(current_operation -> 'patch') key
-  where not (key = any(array['sourceId', 'baseActiveLinkIds', 'activeMembers']::text[]))
+  where not (key = any(array[$allowedKeys]::text[]))
 ) or not ((current_operation -> 'patch') ?&
     array['sourceId', 'baseActiveLinkIds', 'activeMembers']) then
   raise exception 'Relationship replacement has invalid fields'
@@ -2140,7 +2243,7 @@ if not exists (
   where source.${source.idField.columnName} = $sourceId
 ) then
   raise exception 'Relationship source not found' using errcode = 'P0002';
-end if;
+end if;$ownerCheck$personalAccess
 perform pg_advisory_xact_lock(
   hashtextextended('${spec.className}:relationship:' || $sourceId::text, 0)
 );
@@ -2181,7 +2284,7 @@ end if;
 if exists (
   select 1 from public.${spec.tableName} member
   where member.${sourceField.columnName} = $sourceId
-    and member.${deletedAt.columnName} is null
+    and member.${deletedAt.columnName} is null${personal ? '\n    and member.${owner.columnName} = auth.uid()' : ''}
     and not ($existingAuthorization)
 ) then
   raise exception 'Relationship access denied' using errcode = '42501';
@@ -2206,7 +2309,7 @@ set ${activeField.columnName} = false,
     ${updatedAt == null ? '' : '${updatedAt.columnName} = now(),\n    '}${version.columnName} = member.${version.columnName} + 1
 where member.${sourceField.columnName} = $sourceId
   and member.${activeField.columnName}
-  and member.${deletedAt.columnName} is null
+  and member.${deletedAt.columnName} is null${personal ? '\n  and member.${owner.columnName} = auth.uid()' : ''}
   and not exists (
     select 1 from jsonb_array_elements(
       current_operation -> 'patch' -> 'activeMembers'
@@ -3834,6 +3937,8 @@ String principalByIdExpression(
     'public.is_${spec.tableName}_relationship_${operation.name}('
         '$idExpression)',
   RlsPrincipal.authenticated => 'auth.uid() is not null',
+  RlsPrincipal.editor =>
+    'public.${targetEditorFunction(spec.tableName)}($idExpression)',
 };
 
 void _emitProtocolUpcaster(StringBuffer buffer, EntitySpec spec) {
@@ -3943,16 +4048,13 @@ String _referenceValidation(
         reference.targetCollaboration!.membershipTable == spec.tableName;
     final requiresOwnerReference =
         field.isComposition || isWorkflowMembershipTarget;
-    final principals = requiresOwnerReference
-        ? const [RlsPrincipal.owner]
-        : reference.targetSelectPrincipals;
     final readable = requiresOwnerReference
-        ? principals
-              .map(
-                (principal) =>
-                    _targetPrincipalByIdExpression(reference, principal, id),
-              )
-              .join(' or ')
+        ? [
+            _targetPrincipalByIdExpression(reference, RlsPrincipal.owner, id),
+            if (isWorkflowMembershipTarget &&
+                spec.editorTargetField?.name == field.name)
+              targetEditorByIdExpression(reference, id),
+          ].join(' or ')
         : _targetReadableByIdExpression(reference, id);
     final sharesTarget =
         field.isAccessTarget &&
@@ -3993,7 +4095,8 @@ String _workflowMembershipCreateValidationSql(
 }) {
   final membership = spec.workflowMembership;
   if (membership == null) return '';
-  return '''${indent}if ($patchExpression ->> '${membership.participant.name}')::uuid = auth.uid() then
+  // The row owner is the target's owner, whoever invites for them.
+  return '''${indent}if ($patchExpression ->> '${membership.participant.name}')::uuid = ($patchExpression ->> '${spec.ownerField.name}')::uuid then
 $indent  raise exception 'Owner is already a collaborator' using errcode = '22023';
 ${indent}end if;''';
 }

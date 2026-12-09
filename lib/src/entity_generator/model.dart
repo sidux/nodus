@@ -327,7 +327,7 @@ final class EntitySpec {
       ];
     }
     final inferred =
-        activeRelationship?.ownerReference ??
+        activeRelationship?.sourceReference ??
         (ownership == Ownership.separate ? ownerField : null);
     return [?inferred];
   }
@@ -719,6 +719,18 @@ final class EntitySpec {
 
   bool get hasOwnershipReference => ownershipReferenceFields.isNotEmpty;
 
+  /// The source of a relationship whose rows belong to the account that
+  /// makes them (see `PersonalReference`).
+  FieldSpec? get personalReferenceField =>
+      fields.where((field) => field.isPersonalReference).firstOrNull;
+
+  /// The target a workflow membership names, whose editors act on it when
+  /// the membership grants [RlsPrincipal.editor].
+  FieldSpec? get editorTargetField =>
+      security.grants.any((grant) => grant.principal == RlsPrincipal.editor)
+      ? ownershipReferenceFields.singleOrNull
+      : null;
+
   OrderedCollectionSpec? get legacyOrderedCollection {
     final orderField = fields
         .where(
@@ -750,14 +762,13 @@ final class EntitySpec {
   }
 
   ActiveRelationshipSpec? get activeRelationship {
-    if (!canCreate || !canUpdate || ownershipReferenceFields.length != 1) {
-      return null;
-    }
+    final sources = [...ownershipReferenceFields, ?personalReferenceField];
+    if (!canCreate || !canUpdate || sources.length != 1) return null;
     final references = fields
         .where((field) => field.reference != null && !field.nullable)
         .toList(growable: false);
     if (references.length != 2) return null;
-    final ownerReference = ownershipReferenceFields.single;
+    final ownerReference = sources.single;
     if (!references.contains(ownerReference)) return null;
     final targetReference = references.singleWhere(
       (field) => field != ownerReference,
@@ -814,7 +825,7 @@ final class EntitySpec {
     );
     if (hasRequiredRelationshipPayload) return null;
     return ActiveRelationshipSpec(
-      ownerReference: ownerReference,
+      sourceReference: ownerReference,
       targetReference: targetReference,
       activeField: activeField,
     );
@@ -859,14 +870,20 @@ final class OrderedCollectionSpec {
 
 final class ActiveRelationshipSpec {
   const ActiveRelationshipSpec({
-    required this.ownerReference,
+    required this.sourceReference,
     required this.targetReference,
     required this.activeField,
   });
 
-  final FieldSpec ownerReference;
+  /// The source endpoint: the row's owner reference, or its personal
+  /// reference when each account links its own rows.
+  final FieldSpec sourceReference;
   final FieldSpec targetReference;
   final FieldSpec activeField;
+
+  /// Whether each row belongs to the account that made it rather than to the
+  /// source's owner (see `PersonalReference`).
+  bool get personal => sourceReference.isPersonalReference;
 }
 
 final class WorkflowMembershipSpec {
@@ -1446,7 +1463,7 @@ List<ActiveRelationshipCollectionSpec> _resolveActiveRelationshipCollections(
           linkEntity: linkEntity,
           sourceEntity:
               byClassName[relationship
-                  .ownerReference
+                  .sourceReference
                   .reference!
                   .targetClassName]!,
           targetEntity:
@@ -1457,7 +1474,7 @@ List<ActiveRelationshipCollectionSpec> _resolveActiveRelationshipCollections(
           relationship: relationship,
           cardinalityResolution: linkEntity.cardinality == Cardinality.bounded
               ? RelationshipCardinalityResolution.boundedByLinkEntity
-              : relationship.ownerReference.reference!.inverseCardinality ==
+              : relationship.sourceReference.reference!.inverseCardinality ==
                     Cardinality.bounded
               ? RelationshipCardinalityResolution.boundedByOwnerInverse
               : byClassName[relationship
@@ -2111,6 +2128,7 @@ final class FieldSpec {
     this.accessTargetActiveStateEnumType,
     this.accessTargetActiveStateEnumImport,
     this.isOwnerReference = false,
+    this.isPersonalReference = false,
     this.ownerReferenceWritesThrough = true,
     this.isRelationshipEditorAccess = false,
     this.relationshipEditorTargetClassName,
@@ -2178,6 +2196,10 @@ final class FieldSpec {
   final String? accessTargetActiveStateEnumType;
   final String? accessTargetActiveStateEnumImport;
   final bool isOwnerReference;
+
+  /// Whether this reference is the source of a relationship whose rows
+  /// belong to the account that makes them (see `PersonalReference`).
+  final bool isPersonalReference;
 
   /// Whether editors of the owner reference's target may create the row for
   /// its owner (see `OwnerReference.writeThrough`).
@@ -2267,6 +2289,7 @@ final class FieldSpec {
     accessTargetActiveStateEnumType: accessTargetActiveStateEnumType,
     accessTargetActiveStateEnumImport: accessTargetActiveStateEnumImport,
     isOwnerReference: isOwnerReference,
+    isPersonalReference: isPersonalReference,
     ownerReferenceWritesThrough: ownerReferenceWritesThrough,
     isRelationshipEditorAccess: isRelationshipEditorAccess,
     relationshipEditorTargetClassName: relationshipEditorTargetClassName,
@@ -2361,6 +2384,14 @@ final class ValueTransitionSpec {
     principals: principals,
     relationshipBlockers: value,
   );
+
+  ValueTransitionSpec withPrincipals(List<RlsPrincipal> value) =>
+      ValueTransitionSpec(
+        from: from,
+        to: to,
+        principals: value,
+        relationshipBlockers: relationshipBlockers,
+      );
 }
 
 /// Rows of [className] referencing a guarded row through [fieldName] while

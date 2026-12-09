@@ -829,6 +829,23 @@ String _changeRecipientsCase(EntityGraphSpec graph, EntitySpec entity) {
       .where((grant) => grant.operation == RlsOperation.select)
       .map((grant) => grant.principal)
       .toSet();
+  // A personal row reaches its owner only while they read its source.
+  if (entity.personalReferenceField != null) {
+    final readable = _readableByUserExpression(
+      graph,
+      entity,
+      rowAlias: 'target_row',
+      userExpression: 'p_owner_id',
+    );
+    return '''$when
+      return query
+      select p_owner_id
+      where exists (
+        select 1 from public.${entity.tableName} target_row
+        where target_row.${entity.idField.columnName} = p_entity_id
+          and ($readable)
+      );''';
+  }
   // Authenticated reads reaching here are not synchronized, so only the owner
   // and enumerable audiences pull the entity.
   if (selectPrincipals.difference({
@@ -1658,6 +1675,17 @@ List<String> _entityAudienceCandidates(
   // row with its own readers alone, so nobody reaching it through a
   // relationship or a reference is a candidate.
   if (ownReadersOnly) return candidates;
+  if (principals.contains(RlsPrincipal.editor)) {
+    candidates.addAll(
+      _targetEditorCandidates(
+        graph,
+        target,
+        entityId: entityId,
+        aliasPrefix: aliasPrefix,
+        followReferences: followReferences,
+      ),
+    );
+  }
   if (!followReferences &&
       (principals.contains(RlsPrincipal.authenticated) ||
           principals.contains(RlsPrincipal.reference))) {
@@ -2242,6 +2270,10 @@ List<String> _principalIdQueries(
     RlsPrincipal.authenticated => [
       'select $aliasPrefix.$id from $rows where $_setUser is not null',
     ],
+    RlsPrincipal.editor => [
+      'select $aliasPrefix.$id from $rows where '
+          '${targetEditorByIdExpression(entity.editorTargetField!.reference!, '$aliasPrefix.${entity.editorTargetField!.columnName}')}',
+    ],
   };
 }
 
@@ -2398,18 +2430,27 @@ String _emitWorkflowCollaborationSql(EntityGraphSpec graph) {
       entityId: 'p_id',
       includeReadableStates: true,
     );
-    final propagatesReferenceAccess = graph.entities.any(
-      (entity) => entity.accessReferenceFields.any(
-        (field) => field.reference!.targetClassName == target.className,
-      ),
+    final readByEditors = graph.entities.any(
+      (entity) =>
+          _editorReadTarget(entity)?.reference!.targetClassName ==
+          target.className,
     );
-    // Rows shared with relationship editors depend on the member's edit
-    // permission, so a change of it is propagated like a change of access.
+    final propagatesReferenceAccess =
+        readByEditors ||
+        graph.entities.any(
+          (entity) => entity.accessReferenceFields.any(
+            (field) => field.reference!.targetClassName == target.className,
+          ),
+        );
+    // Rows shared with relationship editors, or read by the target's
+    // editors, depend on the member's edit permission, so a change of it is
+    // propagated like a change of access.
     final editPermission =
         propagatesReferenceAccess &&
-            graph.entities.any(
-              (entity) => entity.relationshipEditorAccessFields.isNotEmpty,
-            )
+            (readByEditors ||
+                graph.entities.any(
+                  (entity) => entity.relationshipEditorAccessFields.isNotEmpty,
+                ))
         ? collaboration.editPermissionField
         : null;
     final editorDeclarations = editPermission == null
@@ -2910,16 +2951,29 @@ on public.${target.tableName}
 for each row execute function public.$moveFunction();''';
 }
 
+/// The target reference through which the target's editors read [entity]'s
+/// rows, if its select grants name them.
+FieldSpec? _editorReadTarget(EntitySpec entity) =>
+    entity.security.grants.any(
+      (grant) =>
+          grant.operation == RlsOperation.select &&
+          grant.principal == RlsPrincipal.editor,
+    )
+    ? entity.editorTargetField
+    : null;
+
 String _emitReferenceAccessPropagationSql(EntityGraphSpec graph) {
   final sections = <String>[];
   for (final target in graph.entities) {
     final dependents = <(EntitySpec, List<FieldSpec>)>[];
     for (final entity in graph.entities) {
-      final fields = entity.accessReferenceFields
-          .where(
-            (field) => field.reference!.targetClassName == target.className,
-          )
-          .toList(growable: false);
+      final fields =
+          [...entity.accessReferenceFields, ?_editorReadTarget(entity)]
+              .where(
+                (field) => field.reference!.targetClassName == target.className,
+              )
+              .toSet()
+              .toList(growable: false);
       if (fields.isNotEmpty) dependents.add((entity, fields));
     }
     if (dependents.isEmpty ||
@@ -2934,9 +2988,14 @@ String _emitReferenceAccessPropagationSql(EntityGraphSpec graph) {
     final functionName = 'publish_${target.tableName}_reference_access';
     final body = StringBuffer();
     for (final (dependent, fields) in dependents) {
-      final affected = fields
+      final targets = fields
           .map((field) => 'entity.${field.columnName} = p_target_id')
           .join(' or ');
+      // A personal row reaches its owner alone, so nobody else learns of it,
+      // not even through an identity-only revocation.
+      final affected = dependent.personalReferenceField == null
+          ? targets
+          : '($targets) and entity.${dependent.ownerField.columnName} = p_user_id';
       final readable = _readableByUserExpression(
         graph,
         dependent,
@@ -3223,7 +3282,13 @@ String _readableByUserExpression(
       ),
     );
   }
-  return expressions.isEmpty ? 'false' : expressions.join(' or ');
+  final readers = expressions.isEmpty ? 'false' : expressions.join(' or ');
+  // A personal row is read only while its owner reads its source.
+  if (entity.security.guardsWithReferenceAccess(RlsOperation.select)) {
+    return '($readers) and '
+        '(${_referencesByUserExpression(graph, entity, rowAlias: rowAlias, userExpression: userExpression)})';
+  }
+  return readers;
 }
 
 /// Users reading [entity] as its owner, a participant, or an accepted
@@ -3300,7 +3365,83 @@ String _principalByUserExpression(
     write: write,
   ),
   RlsPrincipal.authenticated => '$userExpression is not null',
+  RlsPrincipal.editor => _targetEditorByUserExpression(
+    graph,
+    entity,
+    rowAlias: rowAlias,
+    userExpression: userExpression,
+  ),
 };
+
+/// Whether [userExpression] edits, without owning, the target that the
+/// membership row [rowAlias] names: the by-user form of
+/// [targetEditorByIdExpression].
+String _targetEditorByUserExpression(
+  EntityGraphSpec graph,
+  EntitySpec entity, {
+  required String rowAlias,
+  required String userExpression,
+}) {
+  final field = entity.editorTargetField!;
+  final target = _entityNamed(graph, field.reference!.targetClassName);
+  final targetId = '$rowAlias.${field.columnName}';
+  return [
+    if (target.security.collaboration?.separatesEditors ?? false)
+      _collaboratorByUserExpression(
+        graph,
+        target,
+        entityId: targetId,
+        userExpression: userExpression,
+        write: true,
+      ),
+    if (target.relationshipAccessOperations.contains(RlsOperation.update))
+      _relationshipAccessByUserExpression(
+        graph,
+        target,
+        operation: RlsOperation.update,
+        entityId: targetId,
+        userExpression: userExpression,
+        aliasPrefix: _sqlAlias('${rowAlias}_${entity.tableName}_target_editor'),
+      ),
+  ].map((expression) => '($expression)').join(' or ');
+}
+
+/// Users who edit, without owning, the target that the membership row
+/// [entityId] names: candidates for [_targetEditorByUserExpression].
+List<String> _targetEditorCandidates(
+  EntityGraphSpec graph,
+  EntitySpec entity, {
+  required String entityId,
+  required String aliasPrefix,
+  required bool followReferences,
+}) {
+  final field = entity.editorTargetField!;
+  final target = _entityNamed(graph, field.reference!.targetClassName);
+  final rowAlias = _sqlAlias('${aliasPrefix}_target_editor');
+  final targetId =
+      '(select $rowAlias.${field.columnName} from '
+      'public.${entity.tableName} $rowAlias where '
+      '$rowAlias.${entity.idField.columnName} = $entityId)';
+  final collaboration = target.security.collaboration;
+  return [
+    if (collaboration?.separatesEditors ?? false)
+      ..._entityAudienceCandidates(
+        graph,
+        target,
+        entityId: targetId,
+        aliasPrefix: rowAlias,
+        ownReadersOnly: true,
+      ),
+    if (target.relationshipAccessOperations.contains(RlsOperation.update))
+      ..._relationshipPathCandidates(
+        graph,
+        target,
+        entityId: targetId,
+        aliasPrefix: rowAlias,
+        followReferences: followReferences,
+      ),
+  ];
+}
 
 String _collaboratorByUserExpression(
   EntityGraphSpec graph,

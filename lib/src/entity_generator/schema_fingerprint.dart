@@ -95,6 +95,7 @@ Map<String, Object?> _entitySchema(EntitySpec entity) => {
         'accessTarget': field.isAccessTarget,
         'composition': field.isComposition,
         'ownerReference': field.isOwnerReference,
+        if (field.isPersonalReference) 'personalReference': true,
         if (!field.ownerReferenceWritesThrough)
           'ownerReferenceWriteThrough': false,
         if (field.isRelationshipEditorAccess)

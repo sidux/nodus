@@ -4383,6 +4383,7 @@ final class ReplaceActiveRelationshipCommand<L, S, T>
     required this.sourceId,
     required Iterable<LocalId<L>> baseActiveLinkIds,
     required Iterable<ActiveRelationshipMember<L, T>> activeMembers,
+    this.ownerId,
   }) : baseActiveLinkIds = List.unmodifiable(baseActiveLinkIds),
        activeMembers = List.unmodifiable(activeMembers) {
     if (this.baseActiveLinkIds.toSet().length !=
@@ -4413,13 +4414,15 @@ final class ReplaceActiveRelationshipCommand<L, S, T>
     required LocalId<S> Function(String source) parseSourceId,
     required LocalId<T> Function(String source) parseTargetId,
   }) {
-    if (payload.length != 3 ||
+    final rawOwnerId = payload['ownerId'];
+    if (payload.length != (payload.containsKey('ownerId') ? 4 : 3) ||
         !payload.containsKey('sourceId') ||
         !payload.containsKey('baseActiveLinkIds') ||
-        !payload.containsKey('activeMembers')) {
+        !payload.containsKey('activeMembers') ||
+        (payload.containsKey('ownerId') && rawOwnerId is! String)) {
       throw const FormatException(
-        'replaceRelationship requires only sourceId, baseActiveLinkIds, and '
-        'activeMembers.',
+        'replaceRelationship requires only sourceId, baseActiveLinkIds, '
+        'activeMembers, and for a personal relationship ownerId.',
       );
     }
     final rawSourceId = payload['sourceId'];
@@ -4458,6 +4461,7 @@ final class ReplaceActiveRelationshipCommand<L, S, T>
         sourceId: parseSourceId(rawSourceId),
         baseActiveLinkIds: rawBaseIds.cast<String>().map(parseLinkId),
         activeMembers: members,
+        ownerId: rawOwnerId as String?,
       );
     } on ArgumentError catch (error) {
       throw FormatException(error.message?.toString() ?? error.toString());
@@ -4468,6 +4472,10 @@ final class ReplaceActiveRelationshipCommand<L, S, T>
   final List<LocalId<L>> baseActiveLinkIds;
   final List<ActiveRelationshipMember<L, T>> activeMembers;
 
+  /// The account whose own links a personal relationship replaces; null for
+  /// a relationship whose links belong to the source's owner.
+  final String? ownerId;
+
   @override
   String get name => 'replaceRelationship';
 
@@ -4476,6 +4484,7 @@ final class ReplaceActiveRelationshipCommand<L, S, T>
     'sourceId': sourceId.value,
     'baseActiveLinkIds': [for (final id in baseActiveLinkIds) id.value],
     'activeMembers': [for (final member in activeMembers) member.toWire()],
+    'ownerId': ?ownerId,
   };
 }
 

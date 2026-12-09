@@ -1280,6 +1280,7 @@ final class LocalEntityEngine<E, T extends TypedGeneratedEntityRecord<E>>
         case RlsPrincipal.collaborator:
         case RlsPrincipal.reference:
         case RlsPrincipal.relationship:
+        case RlsPrincipal.editor:
           // These grants are revocable graph projections. Their canonical
           // authorization remains the generated remote policy, so local
           // validation must not reject an offline mutation from stale data.

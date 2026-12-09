@@ -39,6 +39,10 @@ const _ownerReferenceChecker = TypeChecker.typeNamed(
   OwnerReference,
   inPackage: 'nodus',
 );
+const _personalReferenceChecker = TypeChecker.typeNamed(
+  PersonalReference,
+  inPackage: 'nodus',
+);
 const _relationshipEditorAccessChecker = TypeChecker.typeNamed(
   RelationshipEditorAccess,
   inPackage: 'nodus',
@@ -497,6 +501,16 @@ Future<EntitySpec?> parseEntityAsset(
       field,
     );
     final isOwnerReference = ownerReferenceObject != null;
+    final isPersonalReference = _personalReferenceChecker.hasAnnotationOf(
+      field,
+    );
+    if (isPersonalReference && (isOwnerReference || isComposition)) {
+      throw InvalidGenerationSourceError(
+        '@PersonalReference makes the row belong to the account that links '
+        'it; remove @OwnerReference and @Composition from `${field.name}`.',
+        element: field,
+      );
+    }
     final ownerReferenceTargetReader = ownerReferenceObject == null
         ? null
         : ConstantReader(ownerReferenceObject).peek('targetField');
@@ -585,7 +599,7 @@ Future<EntitySpec?> parseEntityAsset(
     if (isParticipant) {
       _validateParticipantField(field, ownerType);
     }
-    if (accessReferenceObject != null) {
+    if (accessReferenceObject != null || isPersonalReference) {
       _validateAccessReferenceField(field, reference: reference);
     }
     final accessTargetOperations = accessTargetObject == null
@@ -741,7 +755,7 @@ Future<EntitySpec?> parseEntityAsset(
             ? null
             : persisted!.read('renamedFrom').stringValue,
         isParticipant: isParticipant,
-        isAccessReference: accessReferenceObject != null,
+        isAccessReference: accessReferenceObject != null || isPersonalReference,
         isAccessTarget: accessTargetObject != null || isComposition,
         isComposition: isComposition,
         accessTargetOperations: isComposition
@@ -761,6 +775,7 @@ Future<EntitySpec?> parseEntityAsset(
         accessTargetActiveStateEnumType: accessTargetStates.enumType,
         accessTargetActiveStateEnumImport: accessTargetStates.enumImport,
         isOwnerReference: isOwnerReference,
+        isPersonalReference: isPersonalReference,
         ownerReferenceWritesThrough: ownerReferenceWritesThrough,
         isRelationshipEditorAccess: isRelationshipEditorAccess,
         relationshipEditorTargetClassName:
@@ -1339,6 +1354,14 @@ Future<EntitySpec?> parseEntityAsset(
     },
   );
   _validateConvergentCreates(spec, classElement);
+  if (spec.personalReferenceField case final personal?
+      when spec.activeRelationship?.sourceReference != personal) {
+    throw InvalidGenerationSourceError(
+      '@PersonalReference marks the source of an Activatable relationship '
+      'with a unique pair; `${personal.name}` is not one.',
+      element: classElement,
+    );
+  }
   final invalidDraftOverride = fields
       .where((field) => field.draftEditableOverride == true)
       .where((field) => !spec.isDraftEditable(field))
@@ -1523,7 +1546,27 @@ void _validateAndInferWorkflowMembership(
             field.reference!.targetCollaboration!.membershipTable == tableName,
       )
       .toList(growable: false);
-  if (targetReferences.isEmpty) return;
+  final editorGrants = security.grants
+      .where((grant) => grant.principal == RlsPrincipal.editor)
+      .map((grant) => grant.operation)
+      .toSet();
+  if (targetReferences.isEmpty) {
+    if (editorGrants.isNotEmpty) {
+      throw InvalidGenerationSourceError(
+        'RlsPrincipal.editor names the editors of a workflow membership\'s '
+        'target; `$tableName` is not a workflow membership.',
+        element: element,
+      );
+    }
+    return;
+  }
+  if (editorGrants.contains(RlsOperation.delete)) {
+    throw InvalidGenerationSourceError(
+      'Target editors invite, withdraw, and renew memberships; they cannot '
+      'delete them.',
+      element: element,
+    );
+  }
   if (targetReferences.length != 1) {
     throw InvalidGenerationSourceError(
       'A workflow membership entity must reference exactly one collaboration '
@@ -1624,6 +1667,18 @@ void _validateAndInferWorkflowMembership(
         element: element,
       );
     }
+  }
+  // Target editors withdraw and renew invitations wherever the owner does.
+  if (editorGrants.contains(RlsOperation.update)) {
+    fields[fields.indexOf(status)] = status.withTransitions([
+      for (final transition in status.transitions)
+        transition.principals.contains(RlsPrincipal.owner)
+            ? transition.withPrincipals([
+                ...transition.principals,
+                RlsPrincipal.editor,
+              ])
+            : transition,
+    ]);
   }
   Set<RlsPrincipal> actors(ValueTransitionSpec transition) =>
       transition.principals.isEmpty
@@ -2930,10 +2985,12 @@ FieldSpec _parsePersistedVariantComponent(
 }) {
   if (_persistedVariantChecker.hasAnnotationOf(field) ||
       _compositionChecker.hasAnnotationOf(field) ||
-      _accessParticipantChecker.hasAnnotationOf(field)) {
+      _accessParticipantChecker.hasAnnotationOf(field) ||
+      _personalReferenceChecker.hasAnnotationOf(field)) {
     throw InvalidGenerationSourceError(
       'Persisted variant components support scalar/index/reference/access '
-      'metadata, but cannot nest variants, compositions, or participants.',
+      'metadata, but cannot nest variants, compositions, participants, or '
+      'personal references.',
       element: field,
     );
   }
@@ -3528,6 +3585,39 @@ EntityGraphSpec _resolveEntityGraph({
         );
       }
       actingThroughRelationship.add(entity.className);
+    }
+  }
+  for (final entity in entities) {
+    final editorTarget = entity.editorTargetField;
+    if (editorTarget == null) continue;
+    final target = entitiesByClass[editorTarget.reference!.targetClassName]!;
+    final collaborationEditors =
+        target.security.collaboration?.separatesEditors ?? false;
+    final relationshipEditors =
+        relationshipOperations[target.className]?.contains(
+          RlsOperation.update,
+        ) ??
+        false;
+    final readByEditors = entity.security.grants.any(
+      (grant) =>
+          grant.operation == RlsOperation.select &&
+          grant.principal == RlsPrincipal.editor,
+    );
+    if (!collaborationEditors && !relationshipEditors) {
+      throw InvalidGenerationSourceError(
+        '`${entity.className}` grants RlsPrincipal.editor, but '
+        '`${target.className}` has no editors besides its owner: declare '
+        '`editPermissionField` or an @AccessTarget granting update on it.',
+        element: element,
+      );
+    }
+    if (readByEditors && relationshipEditors) {
+      throw InvalidGenerationSourceError(
+        '`${entity.className}` lets `${target.className}` editors read it, '
+        'but relationship editors of `${target.className}` read through '
+        '@RelationshipEditorAccess instead.',
+        element: element,
+      );
     }
   }
   for (final entity in entities) {
@@ -5780,9 +5870,15 @@ SecuritySpec _parseSecurity(
   final hasCollaboration =
       hasCollaborativeCapability || hasExplicitCollaboration;
   final configuredGrants = annotation.peek('grants');
+  final personalReferences =
+      fields?.where((field) => field.isPersonalReference).toList() ??
+      const <FieldSpec>[];
+  // A personal row is its owner's alone: its access reference guards the
+  // owner's grants instead of granting the referenced row's readers.
   final hasAccessReference =
-      fields?.any((field) => field.isAccessReference) ??
-      element.fields.any(_accessReferenceChecker.hasAnnotationOf);
+      personalReferences.isEmpty &&
+      (fields?.any((field) => field.isAccessReference) ??
+          element.fields.any(_accessReferenceChecker.hasAnnotationOf));
   final isComponent = element.allSupertypes.any(
     _componentChecker.isExactlyType,
   );
@@ -5824,7 +5920,7 @@ SecuritySpec _parseSecurity(
       element: element,
     );
   }
-  final referenceAccessGuards = annotation
+  var referenceAccessGuards = annotation
       .read('referenceAccessGuards')
       .listValue
       .map(
@@ -5848,6 +5944,28 @@ SecuritySpec _parseSecurity(
       'already inferred.',
       element: element,
     );
+  }
+  if (personalReferences.isNotEmpty) {
+    if (personalReferences.length != 1 ||
+        personalReferences.single.nullable ||
+        fields!.any((field) => field.isOwnerReference || field.isParticipant) ||
+        hasCollaboration ||
+        referenceAccessGuards.isNotEmpty ||
+        grants.any((grant) => grant.principal != RlsPrincipal.owner)) {
+      throw InvalidGenerationSourceError(
+        '@PersonalReference requires one non-null reference on an entity '
+        'without @OwnerReference, participants, collaboration, explicit '
+        '`referenceAccessGuards`, or grants beyond the owner: its rows are '
+        'their owner\'s alone while they read the referenced row.',
+        element: element,
+      );
+    }
+    referenceAccessGuards = [
+      for (final operation in RlsOperation.values)
+        if (operation != RlsOperation.insert &&
+            grants.any((grant) => grant.operation == operation))
+          operation,
+    ];
   }
 
   CollaborationSpec? collaboration;

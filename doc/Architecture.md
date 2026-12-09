@@ -894,7 +894,13 @@ Capability visibility conventions are:
   `.include` or `.only`. Generation supplies `active = true`, `activate()`, and
   `deactivate()`; the entity repeats none of them. Generated relationship
   mutation internals include inactive identities so link and exact replacement
-  reactivate the unique canonical row instead of creating a duplicate;
+  reactivate the unique canonical row instead of creating a duplicate. A
+  relationship whose source carries `@PersonalReference` in place of
+  `@OwnerReference` is each account's own: reading the source suffices to link
+  it, the link belongs to the account that makes it, only that account reads
+  or changes it, exact replacement and its agent tools touch only the caller's
+  links, and the links stop reaching an account that loses the source, as a
+  person's own tags on a shared goal do;
 - `WorkflowMembership<Target, Principal, Status>` is the conventional
   invite/accept/decline/revoke workflow relationship. The entity declares its
   target reference and any product-specific payload; generation supplies the
@@ -905,8 +911,14 @@ Capability visibility conventions are:
   `pending` invitation: a participant who declined, or left after accepting,
   comes back through the owner's new invitation. A target that distinguishes
   read-only members names a non-null, defaulted membership bool through
-  `CollaborationAccess.workflow(editPermissionField: ...)`; only the owner may
-  update it. Every accepted member then keeps read access to the target and its
+  `CollaborationAccess.workflow(editPermissionField: ...)`; the owner updates
+  it, and so do the target's editors when its `updateBy` names
+  `RlsPrincipal.editor`. Granting `RlsPrincipal.editor` select, insert, or
+  update on a membership lets the target's editors, its accepted members with
+  edit permission and those who update it through a relationship, see every
+  membership, invite, withdraw, and renew invitations as the owner does. The
+  membership row stays the target owner's, deletion stays the owner's, and the
+  generated invitation still refuses the owner as a member. Every accepted member then keeps read access to the target and its
   reference-derived graph, while collaborator mutations, reference-derived
   writes through the target, and relationship-derived update or delete access
   require the permission. Guards that only prove a row's target is visible,

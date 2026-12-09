@@ -225,7 +225,7 @@ String emitEntityGraph(
         "        targetEntityType: '${collection.targetEntity.className}',",
       )
       ..writeln(
-        "        sourceFieldName: '${relationship.ownerReference.name}',",
+        "        sourceFieldName: '${relationship.sourceReference.name}',",
       )
       ..writeln(
         "        targetFieldName: '${relationship.targetReference.name}',",
@@ -1148,7 +1148,7 @@ void _emitGraphRelationships(StringBuffer buffer, EntityGraphSpec graph) {
       if (reference == null) continue;
       final relationship = graph.relationshipFor(source)?.relationship;
       final isMutableRelationshipSource =
-          relationship != null && field == relationship.ownerReference;
+          relationship != null && field == relationship.sourceReference;
       final canCreateThroughReference =
           relationship == null &&
           source.canCreate &&
@@ -1235,7 +1235,7 @@ void _emitActiveRelationshipDraft(
 }) {
   final link = collection.linkEntity;
   final relationship = collection.relationship;
-  final ownerField = relationship.ownerReference;
+  final ownerField = relationship.sourceReference;
   final targetField = relationship.targetReference;
   final source = collection.sourceEntity;
   final relationshipType = '${link.className}Relationship';
@@ -1393,7 +1393,7 @@ void _emitAggregateRootDrafts(
         ),
       for (final relationship in relationships)
         (
-          relationship.relationship.ownerReference.reference!.inverseName,
+          relationship.relationship.sourceReference.reference!.inverseName,
           '${relationship.linkEntity.className}MembershipDraft',
         ),
     ];
@@ -1431,7 +1431,7 @@ void _emitAggregateRootDrafts(
     }
     for (final relationship in relationships) {
       final name =
-          relationship.relationship.ownerReference.reference!.inverseName;
+          relationship.relationship.sourceReference.reference!.inverseName;
       buffer.writeln(
         '    required ${relationship.linkEntity.className}MembershipDraft '
         '$name,',
@@ -1499,7 +1499,7 @@ void _emitAggregateRootDrafts(
     }
     for (final relationship in relationships) {
       final name =
-          relationship.relationship.ownerReference.reference!.inverseName;
+          relationship.relationship.sourceReference.reference!.inverseName;
       buffer.writeln(
         '      $name: ${relationship.linkEntity.className}MembershipDraft.'
         'create(entityGraph, root.id),',
@@ -1554,7 +1554,7 @@ void _emitAggregateRootDrafts(
     }
     for (final relationship in relationships) {
       final name =
-          relationship.relationship.ownerReference.reference!.inverseName;
+          relationship.relationship.sourceReference.reference!.inverseName;
       buffer.writeln(
         '    final $name = await '
         '${relationship.linkEntity.className}MembershipDraft.load('
@@ -1577,7 +1577,7 @@ void _emitAggregateRootDrafts(
     }
     for (final relationship in relationships) {
       final name =
-          relationship.relationship.ownerReference.reference!.inverseName;
+          relationship.relationship.sourceReference.reference!.inverseName;
       buffer.writeln('      $name: $name,');
     }
     buffer
@@ -1605,7 +1605,7 @@ void _emitAggregateRootDrafts(
     }
     for (final relationship in relationships) {
       final name =
-          relationship.relationship.ownerReference.reference!.inverseName;
+          relationship.relationship.sourceReference.reference!.inverseName;
       final type = '${relationship.linkEntity.className}MembershipDraft';
       buffer
         ..writeln('  final $type _$name;')
@@ -1687,7 +1687,7 @@ void _emitAggregateRootDrafts(
     }
     for (final relationship in relationships) {
       buffer.writeln(
-        '    await _${relationship.relationship.ownerReference.reference!.inverseName}.save();',
+        '    await _${relationship.relationship.sourceReference.reference!.inverseName}.save();',
       );
     }
     if (touchesRoot && compositions.isNotEmpty) {
@@ -1723,7 +1723,7 @@ void _emitAggregateRootDrafts(
     }
     for (final relationship in relationships) {
       final name =
-          relationship.relationship.ownerReference.reference!.inverseName;
+          relationship.relationship.sourceReference.reference!.inverseName;
       buffer.writeln('    if (!_$name.isConsumed) _$name.discard();');
     }
     for (final (field, _) in compositions) {
@@ -2306,7 +2306,7 @@ void _emitActiveRelationship(
   required String entityGraphName,
 }) {
   final className = '${source.className}Relationship';
-  final ownerField = relationship.ownerReference;
+  final ownerField = relationship.sourceReference;
   final targetField = relationship.targetReference;
   final activeField = relationship.activeField;
   final targetIdType = targetField.dartType;
@@ -2315,8 +2315,14 @@ void _emitActiveRelationship(
   final deletedAt = source.fields.singleWhere(
     (field) => field.name == EntityConventions.deletedAtFieldName,
   );
+  // A personal relationship is the account's own links to the source.
+  final own = relationship.personal
+      ? ' & ${source.className}Fields.${source.ownerField.name}'
+            '.equals(_entityGraph.accountId)'
+      : '';
   final sourcePredicate =
-      '${source.className}Fields.${ownerField.name}.equals(_${ownerField.name})';
+      '${source.className}Fields.${ownerField.name}.equals(_${ownerField.name})'
+      '$own';
   final activePredicate =
       '$sourcePredicate & '
       '${source.className}Fields.${deletedAt.name}.isNull';
@@ -2338,7 +2344,8 @@ void _emitActiveRelationship(
     ..writeln('               ${source.className}Fields.${ownerField.name}')
     ..writeln('                       .equals(${ownerField.name}) &')
     ..writeln(
-      '                   ${source.className}Fields.${activeField.name}.equals(true) &',
+      '                   ${source.className}Fields.${activeField.name}.equals(true) &'
+      '${relationship.personal ? '\n                   ${source.className}Fields.${source.ownerField.name}.equals(entityGraph.accountId) &' : ''}',
     )
     ..writeln(
       '                   ${source.className}Fields.${deletedAt.name}.isNull &',
@@ -2533,7 +2540,10 @@ void _emitActiveRelationship(
       ..writeln(
         '                ReplaceActiveRelationshipCommand<${source.className}, $sourceEntityType, $targetEntityType>(',
       )
-      ..writeln('                  sourceId: _${ownerField.name},')
+      ..writeln(
+        '                  sourceId: _${ownerField.name},'
+        '${relationship.personal ? '\n                  ownerId: _entityGraph.accountId.value,' : ''}',
+      )
       ..writeln(
         '                  baseActiveLinkIds: baseActive.map((link) => link.id),',
       )

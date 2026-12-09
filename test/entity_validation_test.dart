@@ -11072,9 +11072,229 @@ final class Account {}
       ),
     );
   });
+  test('personal references keep each account\'s links to a shared row '
+      'its own', () async {
+    final ownLinks = contains(
+      'TaskTagLinkFields.ownerId.equals(_entityGraph.accountId)',
+    );
+    await testBuilder(
+      inferredEntityGraphBuilder(BuilderOptions.empty),
+      _personalTagSources(),
+      rootPackage: 'nodus',
+      outputs: {
+        'nodus|lib/nodus.g.dart': decodedMatches(anything),
+        'nodus|lib/src/generated/nodus.explain.g.json': decodedMatches(
+          anything,
+        ),
+        'nodus|test/nodus_test_harness.g.dart': decodedMatches(anything),
+        'nodus|lib/src/generated/nodus.runtime.g.dart': decodedMatches(
+          allOf([ownLinks, contains('ownerId: _entityGraph.accountId.value')]),
+        ),
+        'nodus|supabase/nodus/schema.sql': decodedMatches(
+          allOf([
+            predicate<String>(
+              (sql) => _sqlPolicy(sql, 'task_tag_links_select').contains(
+                '((select auth.uid()) = owner_id) and '
+                '((public.is_tasks_owner(task_tag_links.task_id) or '
+                'task_tag_links.task_id in (select '
+                'public.tasks_collaborator_ids())))',
+              ),
+              'lets only the link owner read it while they read the task',
+            ),
+            predicate<String>(
+              (sql) => _sqlPolicy(sql, 'task_tag_links_update').contains(
+                'public.is_tasks_collaborator(task_tag_links.task_id)',
+              ),
+              'stops changes once the owner no longer reads the task',
+            ),
+            contains(
+              'if not (public.is_tasks_owner(('
+              "current_operation -> 'patch' ->> 'sourceId')::uuid) or "
+              'public.is_tasks_collaborator(('
+              "current_operation -> 'patch' ->> 'sourceId')::uuid)) or exists (",
+            ),
+            contains(
+              '         select 1 from public.task_tag_links other\n'
+              "         where other.task_id = (current_operation -> 'patch' "
+              "->> 'sourceId')::uuid\n"
+              '           and other.tag_id = requested.target_id\n'
+              '           and other.owner_id <> auth.uid()',
+            ),
+            contains(
+              '    and member.active\n'
+              '    and member.deleted_at is null\n'
+              '    and member.owner_id = auth.uid()\n',
+            ),
+            contains(
+              "  select requested.link_id, auth.uid(), (current_operation -> "
+              "'patch' ->> 'sourceId')::uuid, requested.target_id, true, 1",
+            ),
+            predicate<String>((sql) {
+              final recipients = changeRecipientsCase(sql, 'TaskTagLink');
+              return recipients.contains('select p_owner_id') &&
+                  !recipients.contains('union');
+            }, 'addresses each link to its owner alone'),
+          ]),
+        ),
+      },
+    );
+  });
+
+  test('personal references refuse every other way to own or share the '
+      'row', () async {
+    for (final (sources, message) in [
+      (
+        _personalTagSources(
+          reference: '@PersonalReference()\n  @OwnerReference()',
+        ),
+        '@PersonalReference makes the row belong to the account that links it',
+      ),
+      (
+        _personalTagSources(
+          grants:
+              'grants: [RlsGrant(RlsOperation.select, RlsPrincipal.owner), '
+              'RlsGrant(RlsOperation.select, RlsPrincipal.reference)],',
+        ),
+        '@PersonalReference requires one non-null reference',
+      ),
+    ]) {
+      final result = await testBuilder(
+        inferredEntityGraphBuilder(BuilderOptions.empty),
+        sources,
+        rootPackage: 'nodus',
+      );
+
+      expect(result.succeeded, isFalse);
+      expect(result.errors.join('\n'), contains(message));
+    }
+  });
+
+  test('editor grants let a target\'s editors manage its memberships while '
+      'the rows stay the owner\'s', () async {
+    final sources = _editPermissionSources(
+      canEdit:
+          '@Persisted(defaultValue: false, '
+          'updateBy: [RlsPrincipal.owner, RlsPrincipal.editor])',
+      memberGrants:
+          'RlsGrant(RlsOperation.select, RlsPrincipal.editor), '
+          'RlsGrant(RlsOperation.insert, RlsPrincipal.editor), '
+          'RlsGrant(RlsOperation.update, RlsPrincipal.editor),',
+    );
+
+    await testBuilder(
+      inferredEntityGraphBuilder(BuilderOptions.empty),
+      sources,
+      rootPackage: 'nodus',
+      outputs: {
+        'nodus|lib/nodus.g.dart': decodedMatches(anything),
+        'nodus|lib/src/generated/nodus.explain.g.json': decodedMatches(
+          anything,
+        ),
+        'nodus|test/nodus_test_harness.g.dart': decodedMatches(anything),
+        'nodus|lib/src/generated/nodus.runtime.g.dart': decodedMatches(
+          anything,
+        ),
+        'nodus|supabase/nodus/schema.sql': decodedMatches(
+          allOf([
+            predicate<String>(
+              (sql) => _sqlFunctionBody(
+                sql,
+                'public.is_task_members_target_editor(p_id uuid)',
+              ).contains('public.is_tasks_editor('),
+              'derives membership editors from the task\'s editors',
+            ),
+            for (final policy in [
+              'task_members_select',
+              'task_members_insert',
+              'task_members_update',
+            ])
+              predicate<String>(
+                (sql) => _sqlPolicy(sql, policy).contains(
+                  '(public.is_tasks_editor(task_members.task_id)) and '
+                  '((task_members.owner_id = (select target.owner_id from '
+                  'public.tasks target where target.id = '
+                  'task_members.task_id)))',
+                ),
+                'opens $policy to editors on rows the task owner owns',
+              ),
+            contains(
+              "(current_row.status = 'accepted' and (p_patch -> 'status' "
+              "#>> '{}') = 'revoked' and (public.is_task_members_owner(p_id) "
+              'or public.is_task_members_target_editor(p_id)))',
+            ),
+            contains(
+              "public.is_tasks_owner((current_operation -> 'patch' ->> "
+              "'taskId')::uuid) or public.is_tasks_editor(("
+              "current_operation -> 'patch' ->> 'taskId')::uuid)",
+            ),
+            contains(
+              "if (current_operation -> 'patch' ->> 'memberId')::uuid = "
+              "(current_operation -> 'patch' ->> 'ownerId')::uuid then",
+            ),
+            predicate<String>(
+              (sql) => !_sqlPolicy(
+                sql,
+                'task_members_delete',
+              ).contains('is_tasks_editor'),
+              'keeps deletion with the owner',
+            ),
+          ]),
+        ),
+      },
+    );
+  });
+
+  test('editor grants need a workflow membership whose target has '
+      'editors', () async {
+    final withoutEditors =
+        _editPermissionSources(
+          canEdit: '@Persisted(defaultValue: false)',
+          memberGrants: 'RlsGrant(RlsOperation.insert, RlsPrincipal.editor),',
+        )..update(
+          'nodus|lib/task.dart',
+          (source) =>
+              source.replaceFirst("editPermissionField: 'can_edit',", ''),
+        );
+    for (final (sources, message) in [
+      (
+        _editPermissionSources(
+          canEdit: '@Persisted(defaultValue: false)',
+          memberGrants: 'RlsGrant(RlsOperation.delete, RlsPrincipal.editor),',
+        ),
+        'Target editors invite, withdraw, and renew memberships; they cannot '
+            'delete them.',
+      ),
+      (
+        _editPermissionSources(canEdit: '@Persisted(defaultValue: false)')
+          ..update(
+            'nodus|lib/task_attachment.dart',
+            (source) => source.replaceFirst(
+              '@Entity(cardinality: Cardinality.bounded)',
+              '@Entity(cardinality: Cardinality.bounded, grants: ['
+                  'RlsGrant(RlsOperation.select, RlsPrincipal.owner), '
+                  'RlsGrant(RlsOperation.insert, RlsPrincipal.editor)])',
+            ),
+          ),
+        'is not a workflow membership.',
+      ),
+      (withoutEditors, 'has no editors besides its owner'),
+    ]) {
+      final result = await testBuilder(
+        inferredEntityGraphBuilder(BuilderOptions.empty),
+        sources,
+        rootPackage: 'nodus',
+      );
+
+      expect(result.succeeded, isFalse);
+      expect(result.errors.join('\n'), contains(message));
+    }
+  });
 }
 
-Map<String, String> _editPermissionSources({required String canEdit}) =>
+Map<String, String> _editPermissionSources({
+  required String canEdit,
+  String memberGrants = '',
+}) =>
     _sources(r'''
 import 'package:nodus/nodus.dart';
 import 'package:nodus/account.dart';
@@ -11109,6 +11329,7 @@ import 'package:nodus/task.dart';
     RlsGrant(RlsOperation.insert, RlsPrincipal.owner),
     RlsGrant(RlsOperation.update, RlsPrincipal.owner),
     RlsGrant(RlsOperation.update, RlsPrincipal.participant),
+    $memberGrants
   ],
 )
 abstract class TaskMember implements OwnedBy<TaskMember, Account> {
@@ -11155,6 +11376,47 @@ abstract class TaskAttachment
   @AccessReference()
   @Reference(onDelete: ReferenceDeleteAction.cascade)
   abstract final LocalId<Task> taskId;
+}
+''';
+
+/// A task shared with editors, and each account's own tags on it.
+Map<String, String> _personalTagSources({
+  String reference = '@PersonalReference()',
+  String grants = '',
+}) =>
+    _editPermissionSources(
+        canEdit:
+            '@Persisted(defaultValue: true, updateBy: [RlsPrincipal.owner])',
+      )
+      ..['nodus|lib/tag.dart'] = r'''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+
+@Entity(cardinality: Cardinality.bounded)
+abstract class Tag implements OwnedBy<Tag, Account> {
+  abstract final String name;
+}
+'''
+      ..['nodus|lib/task_tag_link.dart'] =
+          '''
+import 'package:nodus/nodus.dart';
+import 'package:nodus/account.dart';
+import 'package:nodus/tag.dart';
+import 'package:nodus/task.dart';
+
+@Entity(
+  cardinality: Cardinality.bounded,
+  indexes: [CompoundIndex([#taskId, #tagId], unique: true)],
+  $grants
+)
+abstract class TaskTagLink
+    implements OwnedBy<TaskTagLink, Account>, Activatable {
+  $reference
+  @Reference(inverse: 'tagLinks', onDelete: ReferenceDeleteAction.cascade)
+  abstract final LocalId<Task> taskId;
+
+  @Reference(inverse: 'taskLinks', onDelete: ReferenceDeleteAction.cascade)
+  abstract final LocalId<Tag> tagId;
 }
 ''';
 

@@ -1164,7 +1164,7 @@ end;
           'AgentAccess.link needs an activatable relationship: '
           '${spec.className}.',
         ));
-    final owner = relationship.ownerReference;
+    final owner = relationship.sourceReference;
     final target = relationship.targetReference;
     String role(FieldSpec field) =>
         snakeCase(field.name.replaceAll(RegExp(r'Id$'), ''));
@@ -1184,16 +1184,23 @@ end;
     };
     final ordered = spec.hasOrderedCapability ? 'last' : null;
     final ownerTable = owner.reference!.targetTableName;
+    // A personal relationship links and unlinks the caller's own rows.
+    final mine = relationship.personal
+        ? '\n    and item.${spec.ownerField.columnName} = auth.uid()'
+        : '';
+    final linkOwner = relationship.personal
+        ? 'to_jsonb(auth.uid())'
+        : 'to_jsonb((select owner_row.owner_id from public.$ownerTable owner_row where owner_row.id = (p_arguments ->> ${_quote(owner.name)})::uuid))';
     final find =
         '''
   select * into current_row from public.$table item
   where item.${owner.columnName} = (public.agent_required(p_arguments, ${_quote(owner.name)}) #>> '{}')::uuid
-    and item.${target.columnName} = (public.agent_required(p_arguments, ${_quote(target.name)}) #>> '{}')::uuid
+    and item.${target.columnName} = (public.agent_required(p_arguments, ${_quote(target.name)}) #>> '{}')::uuid$mine
     and $liveCondition;''';
     final created = [
       "'${spec.idField.name}', to_jsonb(link_id)",
       if (spec.ownerField.name != owner.name)
-        "'${spec.ownerField.name}', to_jsonb((select owner_row.owner_id from public.$ownerTable owner_row where owner_row.id = (p_arguments ->> ${_quote(owner.name)})::uuid))",
+        "'${spec.ownerField.name}', $linkOwner",
       "${_quote(owner.name)}, p_arguments -> ${_quote(owner.name)}",
       "${_quote(target.name)}, p_arguments -> ${_quote(target.name)}",
       "${_quote(relationship.activeField.name)}, 'true'::jsonb",
@@ -1222,7 +1229,7 @@ $find
 $body
   select * into current_row from public.$table item
   where item.${owner.columnName} = (p_arguments ->> ${_quote(owner.name)})::uuid
-    and item.${target.columnName} = (p_arguments ->> ${_quote(target.name)})::uuid
+    and item.${target.columnName} = (p_arguments ->> ${_quote(target.name)})::uuid$mine
     and $liveCondition;
   return case when current_row.${spec.idField.columnName} is null then null else $rowFunction(current_row) end;
 end;

@@ -820,11 +820,15 @@ final class InMemorySyncBackend
     }
     final records = _recordsFor(relationship.linkEntityType);
     final targetRecords = _recordsFor(relationship.targetEntityType);
+    // A personal relationship replaces the caller's own links alone.
+    final ownerId = command.ownerId;
     final sourceMembers = records.entries
         .where(
           (entry) =>
               entry.value[relationship.sourceFieldName] == sourceId &&
-              entry.value[EntityConventions.deletedAtFieldName] == null,
+              entry.value[EntityConventions.deletedAtFieldName] == null &&
+              (ownerId == null ||
+                  entry.value[EntityConventions.ownerFieldName] == ownerId),
         )
         .toList(growable: false);
     if (relationship.ordered) {
@@ -879,6 +883,18 @@ final class InMemorySyncBackend
         );
       }
       final current = byTarget[targetId];
+      if (ownerId != null &&
+          current == null &&
+          records.values.any(
+            (record) =>
+                record[relationship.sourceFieldName] == sourceId &&
+                record[relationship.targetFieldName] == targetId,
+          )) {
+        throw const RejectedSyncException.authorization(
+          code: 'relationship_access_denied',
+          message: 'Another account already links this pair.',
+        );
+      }
       if (current != null && current.key != linkId) {
         throw const VersionConflictException(
           'A relationship pair already has another canonical identity.',
@@ -908,7 +924,10 @@ final class InMemorySyncBackend
               relationship: relationship,
               linkId: linkId,
               sourceId: sourceId,
-              source: source,
+              ownerId:
+                  ownerId ??
+                  source[EntityConventions.ownerFieldName] as String? ??
+                  sourceId,
               targetId: targetId,
               now: now,
             )
@@ -1003,7 +1022,7 @@ final class InMemorySyncBackend
     required RelationshipDefinition relationship,
     required String linkId,
     required String sourceId,
-    required JsonMap source,
+    required String ownerId,
     required String targetId,
     required String now,
   }) {
@@ -1011,8 +1030,7 @@ final class InMemorySyncBackend
     for (final field in descriptor.fields) {
       result[field.name] = switch (field.name) {
         EntityConventions.idFieldName => linkId,
-        EntityConventions.ownerFieldName =>
-          source[EntityConventions.ownerFieldName] ?? sourceId,
+        EntityConventions.ownerFieldName => ownerId,
         final name when name == relationship.sourceFieldName => sourceId,
         final name when name == relationship.targetFieldName => targetId,
         final name when name == relationship.activeFieldName => true,

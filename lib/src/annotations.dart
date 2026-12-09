@@ -248,6 +248,18 @@ enum RlsPrincipal {
   reference,
   relationship,
   authenticated,
+
+  /// Accounts other than the owner who edit the target a
+  /// `WorkflowMembership` names: its accepted members with edit permission,
+  /// when the target declares [CollaborationAccess.editPermissionField], and
+  /// those who update it through a relationship elsewhere in the graph.
+  ///
+  /// Granted on a workflow membership, it lets them manage the target's
+  /// members for its owner: a select grant shows them every membership of
+  /// the target, an insert grant lets them invite, and an update grant lets
+  /// them withdraw and renew invitations and change the fields whose
+  /// `updateBy` names it. The membership row stays the target owner's.
+  editor,
 }
 
 enum CollaborationLifecycle { direct, workflow }
@@ -324,7 +336,8 @@ final class CollaborationAccess {
   /// its reference-derived graph, but only members whose column is true gain
   /// collaborator mutations, reference writes through the target, and
   /// relationship-derived update or delete access. When omitted, every
-  /// accepted member is an editor.
+  /// accepted member is an editor. The owner sets the column, and so do the
+  /// target's editors when its `updateBy` names [RlsPrincipal.editor].
   final String? editPermissionField;
 }
 
@@ -975,6 +988,22 @@ final class RelationshipEditorAccess {
   /// by someone else, such as a check an assignee asked for on the owner's
   /// task.
   final bool includeOwner;
+}
+
+/// Marks the source of an activatable relationship whose rows belong to the
+/// account that makes them, rather than to the source's owner.
+///
+/// Whoever reads the referenced row links their own rows to it, and each row
+/// is read and changed by its owner alone, only while they still read the
+/// referenced row: losing that access revokes their rows. Replacing a
+/// source's links, from a draft or through the server command, touches only
+/// the caller's own rows. For example, each member of a shared goal tags it
+/// with their own tags, which nobody else sees.
+///
+/// The entity declares no [OwnerReference] and keeps the default owner
+/// grants; the field also counts as an [AccessReference].
+final class PersonalReference {
+  const PersonalReference();
 }
 
 /// Derives the synchronized row owner from one typed entity reference.
