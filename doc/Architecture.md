@@ -3050,6 +3050,21 @@ declared `@Action` joins only with `@AgentTool`. A document composed through
 the entity, its fields, and its actions become tool and argument
 descriptions.
 
+A list tool returns a page, `{items, nextCursor}`, most recently changed
+first with the id breaking ties; passing `nextCursor` back as `cursor` reads
+the rows after it. Besides `query`, enum, and reference filters, it filters
+by every activatable relationship reaching the entity from another
+agent-readable entity, named after the far end's reference: `goalId` on
+`list_tasks` keeps the tasks linked to that goal. From the end that holds
+the links, a hierarchy adds an `under` filter, such as `underGoalId`, that
+also keeps the rows linked below it. A relationship between rows of one
+kind adds no filter. List rows, and the rows a get tool returns beside its
+own, cut each `@AgentText` to its first 280 characters; a get tool reads
+its row's texts whole, with up to 100 rows of each kind that point to it,
+most recently changed first. Reads build their rows inline in one query, so
+the row-level security of a composed text runs once per call rather than
+once per row.
+
 The target emits one manifest function (`list_agent_tools`) and one
 dispatcher (`run_agent_tool`). Every write runs through the generated push
 function with the caller's own identity, so an agent meets exactly the rules,

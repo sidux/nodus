@@ -1250,7 +1250,7 @@ set search_path = '' as \$\$
     select parent.$id, parent.${parent.columnName}, lineage.depth + 1
     from public.${entity.tableName} parent
     join lineage on parent.$id = lineage.parent_id
-    where lineage.depth < $_maxLineageDepth
+    where lineage.depth < $maxLineageDepth
   )
   select distinct lineage.id from lineage;
 \$\$;
@@ -1258,7 +1258,8 @@ set search_path = '' as \$\$
 revoke all on function public.$function(uuid) from $supabaseApiRoles;''';
 }
 
-const _maxLineageDepth = 64;
+/// How far a walk up or down a hierarchy goes, so a cycle cannot loop.
+const maxLineageDepth = 64;
 
 /// Moving a subtree under another parent moves the access its old and new
 /// ancestors share, so both audiences receive snapshots or revocations.
@@ -2391,7 +2392,7 @@ set search_path = '' as \$\$
     select child.$id, subtree.depth + 1
     from public.${entity.tableName} child
     join subtree on child.${parent.columnName} = subtree.id
-    where subtree.depth < $_maxLineageDepth
+    where subtree.depth < $maxLineageDepth
   )
   select distinct subtree.id from subtree;
 \$\$;

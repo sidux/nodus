@@ -5,6 +5,7 @@ import 'package:source_gen/source_gen.dart';
 
 import 'action_requirements.dart';
 import 'check_ins.dart';
+import 'graph_sql_emitter.dart' show maxLineageDepth;
 import 'member_operations.dart';
 import 'member_operations_sql.dart'
     show MemberOperationsSql, derivedActionPatch;
@@ -120,6 +121,9 @@ String emitAgentSurfaceSql(EntityGraphSpec graph) {
         'public.agent_required(jsonb, text)',
         'public.agent_flags_in(jsonb, text[])',
         'public.agent_flags_out(bigint, text[])',
+        'public.agent_excerpt(text)',
+        'public.agent_cursor(jsonb)',
+        'public.agent_cursor_value(text)',
         for (final entity in entities)
           '${entity.rowFunction}(public.${entity.table})',
         for (final text in {
@@ -310,10 +314,69 @@ as \$\$
   ), '[]'::jsonb) end
 \$\$;
 
+-- List rows carry the start of each text; get tools read it whole.
+create or replace function public.agent_excerpt(p_text text)
+returns text
+language sql
+immutable
+set search_path = ''
+as \$\$
+  select case
+    when char_length(p_text) > $_excerptLength then left(p_text, ${_excerptLength - 1}) || '…'
+    else p_text
+  end
+\$\$;
+
+-- A list page ends at the recency and id of its last row; the next page
+-- starts after them.
+create or replace function public.agent_cursor(p_position jsonb)
+returns text
+language sql
+immutable
+set search_path = ''
+as \$\$
+  select replace(encode(convert_to(p_position::text, 'UTF8'), 'base64'), chr(10), '')
+\$\$;
+
+create or replace function public.agent_cursor_value(p_cursor text)
+returns jsonb
+language plpgsql
+immutable
+set search_path = ''
+as \$\$
+declare
+  cursor_position jsonb;
+begin
+  if p_cursor is null then
+    return null;
+  end if;
+  begin
+    cursor_position := convert_from(decode(p_cursor, 'base64'), 'UTF8')::jsonb;
+  exception when others then
+    cursor_position := null;
+  end;
+  if jsonb_typeof(cursor_position) is distinct from 'array' then
+    raise exception 'Invalid cursor: pass the nextCursor of the previous page'
+      using errcode = '22023';
+  end if;
+  if jsonb_array_length(cursor_position) <> 2 then
+    raise exception 'Invalid cursor: pass the nextCursor of the previous page'
+      using errcode = '22023';
+  end if;
+  return cursor_position;
+end;
+\$\$;
+
 revoke all on function public.agent_session_active() from $_apiRoles;
 grant execute on function public.agent_session_active() to authenticated;
 ''';
 }
+
+/// The characters of each text a list row carries.
+const _excerptLength = 280;
+
+/// The rows of each kind a get tool returns with the row they point to.
+const _relatedLimit = 100;
 
 final class _AgentEntity {
   _AgentEntity(this.spec, this.texts, this.graph);
@@ -454,12 +517,20 @@ final class _AgentEntity {
 
   String get rowFunction => 'public.agent_${table}_row';
 
-  String rowFunctionSql() {
+  /// The agent-facing JSON of the row [row] names, with each text cut to
+  /// its start when [excerpt] is set.
+  ///
+  /// Reads inline this expression rather than call [rowFunction] per row: a
+  /// function with a search path runs apart from the query calling it, so
+  /// the row-level security of the text it reads would be evaluated again
+  /// for every row.
+  String rowSql(String row, {bool excerpt = false}) {
     final pairs = <String>[
       for (final field in outputFields)
-        "${_quote(field.name)}, ${_outSql(field, 'p_row.${field.columnName}')}",
+        "${_quote(field.name)}, ${_outSql(field, '$row.${field.columnName}')}",
       for (final text in texts)
-        "${_quote(text.argumentName)}, ${text.readSql('p_row')}",
+        "${_quote(text.argumentName)}, "
+            "${excerpt ? 'public.agent_excerpt(${text.readSql(row)})' : text.readSql(row)}",
     ];
     final objects = <String>[];
     for (var start = 0; start < pairs.length; start += 40) {
@@ -468,17 +539,27 @@ final class _AgentEntity {
         'jsonb_build_object(\n    ${pairs.sublist(start, end).join(',\n    ')}\n  )',
       );
     }
-    return '''
+    return objects.join(' || ');
+  }
+
+  String rowFunctionSql() =>
+      '''
 create or replace function $rowFunction(p_row public.$table)
 returns jsonb
 language sql
 stable
 set search_path = ''
 as \$\$
-  select ${objects.join(' || ')}
+  select ${rowSql('p_row')}
 \$\$;
 ''';
-  }
+
+  String get _idColumn => spec.idField.columnName;
+
+  /// Rows ordered as list and get tools return them: most recently changed
+  /// first, the id breaking ties so pages never overlap.
+  String _recencyOrder(String row) =>
+      '$row.$recencyColumn desc, $row.$_idColumn desc';
 
   String get liveCondition =>
       spec.hasSoftDeletableCapability ? 'item.deleted_at is null' : 'true';
@@ -493,7 +574,7 @@ as \$\$
   }
 
   List<_AgentTool> tools(List<_AgentEntity> all) => [
-    if (access.list) _listTool(),
+    if (access.list) _listTool(all),
     _getTool(all),
     if (access.create) _createTool(),
     if (access.edit) _editTool(),
@@ -1285,7 +1366,7 @@ ${_pushSql(spec, operation: 'patch', entityId: 'current_row.${spec.idField.colum
     return ' ${doc.split('\n\n').first.replaceAll('\n', ' ')}';
   }
 
-  _AgentTool _listTool() {
+  _AgentTool _listTool(List<_AgentEntity> all) {
     final name = 'list_$table';
     final properties = <String, Object?>{
       'query': {
@@ -1297,6 +1378,11 @@ ${_pushSql(spec, operation: 'patch', entityId: 'current_row.${spec.idField.colum
         'minimum': 1,
         'maximum': 200,
         'description': 'At most this many rows; 50 by default.',
+      },
+      'cursor': {
+        'type': 'string',
+        'description':
+            'The nextCursor of the previous page, to read the rows after it.',
       },
     };
     final conditions = <String>[liveCondition];
@@ -1336,6 +1422,23 @@ ${_pushSql(spec, operation: 'patch', entityId: 'current_row.${spec.idField.colum
         );
       }
     }
+    final filters = _linkFilters(all);
+    for (final filter in filters) {
+      if (properties.containsKey(filter.name)) {
+        throw InvalidGenerationSourceError(
+          'Agent list_$table has two filters named `${filter.name}`: name the '
+          'relationships of ${spec.className} apart.',
+        );
+      }
+      properties[filter.name] = {
+        'type': 'string',
+        'format': 'uuid',
+        'description': filter.description,
+      };
+      conditions.add(
+        '(${filter.variable} is null or item.$_idColumn = any(${filter.variable}))',
+      );
+    }
     final searchable = [
       for (final field in spec.fields)
         if (field.sqlType == SqlType.text &&
@@ -1349,11 +1452,25 @@ ${_pushSql(spec, operation: 'patch', entityId: 'current_row.${spec.idField.colum
         '(search_text is null or ${searchable.map((value) => 'strpos(lower(coalesce($value, \'\')), lower(search_text)) > 0').join(' or ')})',
       );
     }
+    final recency = spec.fields.singleWhere(
+      (field) => field.columnName == recencyColumn,
+    );
+    conditions.add(
+      '(page_start is null or (item.$recencyColumn, item.$_idColumn) < '
+      '((page_start ->> 0)::${_sqlCast(recency)}, '
+      '(page_start ->> 1)::${_sqlCast(spec.idField)}))',
+    );
+    final cutTexts = texts.isEmpty
+        ? ''
+        : ' Texts longer than $_excerptLength characters end in "…"; '
+              'get_$singular reads them whole.';
     return _AgentTool(
       name: name,
       title: 'List ${_plural(label)}',
       description:
-          'Lists the ${_plural(label)} you can see, most recently changed first.$_summary',
+          'Lists the ${_plural(label)} you can see, most recently changed '
+          'first, as items with a nextCursor while more remain: pass it back '
+          'as cursor for the next page.$cutTexts$_summary',
       properties: properties,
       required: const [],
       readOnly: true,
@@ -1370,23 +1487,110 @@ as \$\$
 declare
   row_limit integer;
   search_text text := nullif(btrim(p_arguments ->> 'query'), '');
+  page_start jsonb;
+${[for (final filter in filters) '  ${filter.variable} uuid[];'].join('\n')}
 begin
   perform public.agent_require_access();
   perform public.agent_check_arguments(p_arguments, array[${properties.keys.map(_quote).join(', ')}]);
   row_limit := least(greatest(coalesce((p_arguments ->> 'limit')::integer, 50), 1), 200);
-  return coalesce((
-    select jsonb_agg($rowFunction(picked.item) order by (picked.item).$recencyColumn desc)
-    from (
-      select item from public.$table item
+  page_start := public.agent_cursor_value(p_arguments ->> 'cursor');
+${[for (final filter in filters) "  if p_arguments ? ${_quote(filter.name)} then\n    ${filter.variable} := array(${filter.selectSql});\n  end if;"].join('\n')}
+  return (
+    with picked as materialized (
+      select item.*, row_number() over (order by ${_recencyOrder('item')}) as agent_position
+      from public.$table item
       where ${conditions.join('\n        and ')}
-      order by item.$recencyColumn desc
-      limit row_limit
-    ) picked
-  ), '[]'::jsonb);
+      order by ${_recencyOrder('item')}
+      limit row_limit + 1
+    )
+    select jsonb_build_object(
+      'items', coalesce(
+        jsonb_agg(${rowSql('picked', excerpt: true)} order by picked.agent_position)
+          filter (where picked.agent_position <= row_limit),
+        '[]'::jsonb
+      ),
+      'nextCursor', case when count(*) > row_limit then public.agent_cursor((
+        array_agg(jsonb_build_array(picked.$recencyColumn, picked.$_idColumn))
+          filter (where picked.agent_position = row_limit)
+      )[1]) end
+    )
+    from picked
+  );
 end;
 \$\$;
 ''',
     );
+  }
+
+  /// Filters by the rows an activatable relationship links each row to,
+  /// such as the tasks linked to one goal. From the end that holds the links,
+  /// a hierarchy adds an `under` filter taking the rows below it as well,
+  /// such as the tasks of a goal and its subgoals.
+  List<_LinkFilter> _linkFilters(List<_AgentEntity> all) {
+    final filters = <_LinkFilter>[];
+    for (final link in all) {
+      final relationship = link.spec.activeRelationship;
+      if (relationship == null) continue;
+      final source = relationship.sourceReference;
+      final target = relationship.targetReference;
+      // A relationship between rows of one kind reads ambiguously as a
+      // filter; its get tool names both ends.
+      if (source.reference!.targetClassName ==
+          target.reference!.targetClassName) {
+        continue;
+      }
+      final live = [
+        'link.${relationship.activeField.columnName}',
+        if (link.spec.hasSoftDeletableCapability) 'link.deleted_at is null',
+      ].join(' and ');
+      for (final (mine, other) in [(source, target), (target, source)]) {
+        if (mine.reference!.targetClassName != spec.className) continue;
+        final end = all
+            .where(
+              (entity) =>
+                  entity.spec.className == other.reference!.targetClassName,
+            )
+            .firstOrNull;
+        if (end == null) continue;
+        final argument = '(p_arguments ->> ${_quote(other.name)})::uuid';
+        String linkedTo(String ids) =>
+            'select link.${mine.columnName} from public.${link.table} link '
+            'where $live and link.${other.columnName} $ids';
+        filters.add(
+          _LinkFilter(
+            name: other.name,
+            description: 'Only ${_plural(label)} linked to this ${end.label}.',
+            selectSql: linkedTo('= $argument'),
+          ),
+        );
+        final parent = end.spec.lineageParentField;
+        if (other.name != source.name || parent == null) continue;
+        final under = 'under${_capitalized(other.name)}';
+        final id = end._idColumn;
+        final childLive = end.spec.hasSoftDeletableCapability
+            ? ' and child.deleted_at is null'
+            : '';
+        filters.add(
+          _LinkFilter(
+            name: under,
+            description:
+                'Only ${_plural(label)} linked to this ${end.label} or to any '
+                '${end.label} below it.',
+            selectSql: linkedTo(
+              'in (with recursive tree(id, depth) as ('
+              'select node.$id, 0 from public.${end.table} node '
+              "where node.$id = (p_arguments ->> ${_quote(under)})::uuid "
+              'union select child.$id, tree.depth + 1 '
+              'from public.${end.table} child '
+              'join tree on child.${parent.columnName} = tree.id '
+              'where tree.depth < $maxLineageDepth$childLive'
+              ') select tree.id from tree)',
+            ),
+          ),
+        );
+      }
+    }
+    return filters;
   }
 
   String _selectRowSql(String into, {bool write = true}) {
@@ -1457,13 +1661,14 @@ end;
         );
         related.add('''
 ${_quote(key)}, coalesce((
-      select jsonb_agg(${other.rowFunction}(picked.related))
+      select jsonb_agg(${other.rowSql('picked', excerpt: true)} order by ${other._recencyOrder('picked')})
       from (
-        select related from public.${other.table} related
-        where related.${field.columnName} = current_row.${spec.idField.columnName}
+        select related.* from public.${other.table} related
+        where related.${field.columnName} = current_row.$_idColumn
           and ${other.spec.hasSoftDeletableCapability ? 'related.deleted_at is null' : 'true'}
           ${active == null ? '' : 'and related.${active.activeField.columnName}'}
-        limit 100
+        order by ${other._recencyOrder('related')}
+        limit $_relatedLimit
       ) picked
     ), '[]'::jsonb)''');
       }
@@ -1475,7 +1680,9 @@ ${_quote(key)}, coalesce((
       name: name,
       title: 'Get $label',
       description:
-          'Reads one $label by id, with the rows that point to it.$_summary',
+          'Reads one $label by id, with the rows that point to it: up to '
+          '$_relatedLimit of each kind, most recently changed first, their '
+          'texts cut to $_excerptLength characters.$_summary',
       properties: {
         'id': {'type': 'string', 'format': 'uuid'},
       },
@@ -1497,7 +1704,7 @@ begin
   perform public.agent_require_access();
   perform public.agent_check_arguments(p_arguments, array['id']);
 ${_selectRowSql('current_row', write: false)}
-  return $rowFunction(current_row)$relatedSql;
+  return ${rowSql('current_row')}$relatedSql;
 end;
 \$\$;
 ''',
@@ -2113,6 +2320,33 @@ end;
 ''';
   }
 }
+
+/// A list filter by an activatable relationship: the ids of the rows the
+/// relationship links to the argument named [name].
+final class _LinkFilter {
+  const _LinkFilter({
+    required this.name,
+    required this.description,
+    required this.selectSql,
+  });
+
+  final String name;
+  final String description;
+  final String selectSql;
+
+  String get variable => 'filter_${snakeCase(name)}';
+}
+
+/// The cast reading a cursor's part back as [field]'s column type.
+String _sqlCast(FieldSpec field) => switch (field.sqlType) {
+  SqlType.text => 'text',
+  SqlType.uuid => 'uuid',
+  SqlType.boolean => 'boolean',
+  SqlType.integer => 'bigint',
+  SqlType.real => 'double precision',
+  SqlType.date => 'date',
+  SqlType.timestampWithTimeZone => 'timestamptz',
+};
 
 final class _AgentTool {
   const _AgentTool({
