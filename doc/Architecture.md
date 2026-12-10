@@ -1970,8 +1970,10 @@ and a check-in and an undo function in every schema-capable target.
 
 The part enum declares its `@DayParts` once, which generates the
 part-of-day function both targets use. A check-in belongs to the owner's
-local day and the current part of it, unless the subject is scheduled for
-the whole day; it is one row per owner, day, and part, restored and updated
+local day and to a part it is scheduled for, the current one by default,
+whatever the time of day, unless the subject is scheduled for the whole
+day; its `at` field keeps when it happened. It is one row per owner, day,
+and part, restored and updated
 when repeated, unless an `intervals` case is active, which makes each
 check-in a new row allowed once the interval since the owner's latest has
 passed. Undoing removes the matching rows and records each with the

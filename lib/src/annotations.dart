@@ -1664,9 +1664,10 @@ final class DayParts {
 ///
 /// A check-in belongs to the owner's local day and to a part of that day,
 /// named by an enum with [DayParts]. It is refused when a [refusals] field
-/// of the subject is set, when [scheduledParts] covers neither the part nor
-/// the whole day, and when the part is not the current one unless the whole
-/// day is scheduled. A subject scheduled for the whole day is checked in for
+/// of the subject is set and when [scheduledParts] covers neither the part
+/// nor the whole day. A scheduled part may be checked in at any time of day,
+/// so a late or early check-in still counts for its part while [at] keeps
+/// when it happened. A subject scheduled for the whole day is checked in for
 /// the whole day.
 ///
 /// Without an active [intervals] case a check-in is one per owner, day, and

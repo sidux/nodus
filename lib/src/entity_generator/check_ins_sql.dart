@@ -165,9 +165,6 @@ ${refusals.join('\n')}
   if not whole_day and (subject.${resolved.scheduledParts.columnName} & (case requested ${_bitCases()} end)) = 0 then
     raise exception ${_quote('The $subjectWords is not scheduled for this $partWords.')} using errcode = '22023';
   end if;
-  if not whole_day and requested <> current_part then
-    raise exception ${_quote('The $subjectWords can only be checked in during the current $partWords.')} using errcode = '22023';
-  end if;
   if interval_active then
     select * into item from $logTable log_row
     where log_row.${resolved.subjectField.columnName} = p_subject_id

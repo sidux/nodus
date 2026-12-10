@@ -390,8 +390,11 @@ final class _DartCheckIns {
         '[${resolved.part.name}]',
       )
       ..writeln(
-        '  /// defaults to the current part of the day; [fill] completes the '
-        'check-in\'s',
+        '  /// defaults to the current part of the day, and any scheduled part '
+        'may be',
+      )
+      ..writeln(
+        '  /// checked in at any time of day; [fill] completes the check-in\'s',
       )
       ..writeln(
         '  /// draft before it is saved, while the rows it updates stay '
@@ -417,8 +420,9 @@ final class _DartCheckIns {
       ..writeln('    final now = entityGraph.nowUtc();')
       ..writeln('    final local = now.toLocal();')
       ..writeln('    final today = LocalDate.fromDateTime(local);')
-      ..writeln('    final current = ${resolved.partAtDart}(local);')
-      ..writeln('    final requested = ${resolved.part.name} ?? current;')
+      ..writeln(
+        '    final requested = ${resolved.part.name} ?? ${resolved.partAtDart}(local);',
+      )
       ..writeln(
         '    final wholeDay = this.${resolved.scheduledParts.name}.contains($wholeDay);',
       )
@@ -429,16 +433,6 @@ final class _DartCheckIns {
         _throw(
           resolved.part.name,
           'The $subjectWords is not scheduled for this $partWords.',
-          '      ',
-        ),
-      )
-      ..writeln('    }')
-      ..writeln('    if (!wholeDay && requested != current) {')
-      ..writeln(
-        _throw(
-          resolved.part.name,
-          'The $subjectWords can only be checked in during the current '
-              '$partWords.',
           '      ',
         ),
       )

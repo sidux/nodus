@@ -2852,8 +2852,8 @@ end;
       part.name: schema(
         part,
         'The part of the day to check in for; the current one by default. '
-        'Only the current part of the day can be checked in, unless the '
-        '$subjectLabel is for the whole day.',
+        'Any part the $subjectLabel is scheduled for can be checked in at '
+        'any time of day.',
       ),
       for (final field in checkIns.details)
         field.name: schema(field, 'Recorded with the check-in.'),
@@ -2865,9 +2865,9 @@ end;
         title: 'Check in $subjectLabel',
         description:
             'Checks a $subjectLabel in for today with the same rules as the '
-            'app: in the current part of the day, only when scheduled then, '
-            'and for an interval $subjectLabel only once its interval has '
-            'passed. Checking in again updates the check-in. Returns the '
+            'app: for a part of the day it is scheduled for, at any time of '
+            'day, and for an interval $subjectLabel only once its interval '
+            'has passed. Checking in again updates the check-in. Returns the '
             'check-in.',
         properties: properties,
         required: [subjectArgument],
