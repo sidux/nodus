@@ -2440,19 +2440,10 @@ final class LocalEntityQuery<E> implements ExhaustiveEntityRead<E> {
       }
       if (!current.hasMore) return List<E>.unmodifiable(current.items);
 
-      final previousLength = current.items.length;
+      // A change landing meanwhile replaces this page with a reload that may
+      // hold no more items than before, so progress is judged where a page is
+      // applied rather than by comparing lengths here.
       await _controller.loadNextPage();
-      await _controller.waitForIdle();
-      final next = state.value;
-      if (next case EntityQueryFailure<E>(:final error)) throw error;
-      if (next is EntityQueryDisposed<E>) {
-        throw StateError('Entity query was disposed while loading.');
-      }
-      if (next.hasMore && next.items.length <= previousLength) {
-        final error = StateError('Entity query paging made no progress.');
-        _controller.reportExhaustiveFailure(error);
-        throw error;
-      }
     }
   }
 
@@ -3610,15 +3601,6 @@ final class _LocalEntityQueryController<E> {
     }
   }
 
-  void reportExhaustiveFailure(Object error) {
-    if (_disposed.value || _loader == null) return;
-    runInAction(() {
-      _databaseError.value = error;
-      _databaseHasMore.value = false;
-      _databasePhase.value = _DatabaseQueryPhase.failure;
-    });
-  }
-
   Future<void> _reload() {
     final active = _activeLoad;
     if (active != null) {
@@ -3703,6 +3685,18 @@ final class _LocalEntityQueryController<E> {
       }
       if (_disposed.value || generation != _loadGeneration) {
         page.release?.call();
+        return;
+      }
+      if (!replace && page.hasMore && page.items.isEmpty) {
+        // Asking again would never end, so this failure offers no more pages.
+        page.release?.call();
+        runInAction(() {
+          _databaseError.value = StateError(
+            'Entity query paging made no progress.',
+          );
+          _databaseHasMore.value = false;
+          _databasePhase.value = _DatabaseQueryPhase.failure;
+        });
         return;
       }
       runInAction(() {
@@ -6169,18 +6163,22 @@ final class SyncWorker {
   Future<void> _runRequestedDrains() async {
     do {
       _rerunRequested = false;
-      final pausedForRetry = await _drain();
-      if (pausedForRetry) {
-        _rerunRequested = false;
-        return;
-      }
+      await _drain();
     } while (_rerunRequested);
   }
 
-  Future<bool> _drain() async {
+  /// Works through everything due on this target.
+  ///
+  /// Work that failed for now waits out its own retry, so the claims after it
+  /// reach the other direction: failing pulls never hold back edits, and a
+  /// failing push never holds back a requested pull. A second such failure
+  /// ends the drain, because an unreachable server would otherwise keep
+  /// either direction due for ever.
+  Future<void> _drain() async {
+    var waitedForRetry = false;
     while (true) {
       final item = await _persistence.claimNext(target);
-      if (item == null) return false;
+      if (item == null) return;
 
       try {
         if (item.target != target) {
@@ -6236,7 +6234,8 @@ final class SyncWorker {
         final retryAt = outcome.retryAt;
         if (retryAt != null) _scheduleWake(target, retryAt);
         if (outcome.continueDraining) continue;
-        return true;
+        if (waitedForRetry) return;
+        waitedForRetry = true;
       }
     }
   }

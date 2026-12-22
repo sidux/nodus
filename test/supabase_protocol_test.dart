@@ -160,6 +160,9 @@ void main() {
     for (final expectation in [
       ('23503', SyncRejectionCategory.relationship, 'foreign_key_violation'),
       ('23505', SyncRejectionCategory.validation, 'unique_violation'),
+      // Text holding U+0000, which no retry can ever store.
+      ('22P05', SyncRejectionCategory.validation, 'invalid_operation'),
+      ('22003', SyncRejectionCategory.validation, 'invalid_operation'),
     ]) {
       final fixture = _errorFixture(expectation.$1);
       addTearDown(fixture.dispose);
@@ -207,6 +210,49 @@ void main() {
       throwsA(waits),
     );
     expect(requests, 0, reason: 'nothing is sent without the account');
+  });
+
+  test('a session refresh nobody answers fails as retryable instead of '
+      'holding the sync lane', () async {
+    const account = 'a0000000-0000-7000-8000-0000000000aa';
+    final unanswered = Completer<http.Response>();
+    final client = SupabaseClient(
+      'https://example.invalid',
+      'test-anon-key',
+      authOptions: const AuthClientOptions(autoRefreshToken: false),
+      httpClient: MockClient((request) {
+        if (request.url.path.endsWith('/auth/v1/token')) {
+          return unanswered.future;
+        }
+        throw StateError('Nothing may be sent without a session.');
+      }),
+    );
+    await client.auth.setInitialSession(
+      _sessionJson(account, _tokenExpiringAt(DateTime.utc(2026))),
+    );
+    expect(client.auth.currentSession?.isExpired, isTrue);
+    final backend = SupabaseSyncBackend.graph(
+      client: client,
+      definition: _testGraphDefinition(),
+      accountId: account,
+      requestTimeout: const Duration(milliseconds: 20),
+    );
+    addTearDown(() async {
+      await backend.disposeRemoteChangeSignals();
+      unanswered.complete(http.Response('{}', 500));
+      await client.dispose();
+    });
+
+    await expectLater(
+      backend.pull(afterSequence: ServerSequence.zero),
+      throwsA(
+        isA<RetryableSyncException>().having(
+          (error) => error.code,
+          'code',
+          'request_timeout',
+        ),
+      ),
+    );
   });
 
   test('a request started for one account still carries that account\'s '
@@ -640,6 +686,13 @@ const _laterFields = [
     conflictPolicy: FieldConflictPolicy.serverWins,
   ),
 ];
+
+/// The client reads a session's expiry from its token.
+String _tokenExpiringAt(DateTime expiresAt) => [
+  {'alg': 'HS256', 'typ': 'JWT'},
+  {'exp': expiresAt.millisecondsSinceEpoch ~/ 1000},
+  'signature',
+].map((part) => base64Url.encode(utf8.encode(jsonEncode(part)))).join('.');
 
 String _sessionJson(String userId, String accessToken) => jsonEncode({
   'access_token': accessToken,

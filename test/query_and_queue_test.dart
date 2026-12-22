@@ -525,6 +525,70 @@ void main() {
     expect(scheduledAt, retryAt);
   });
 
+  test('Given a pull that fails for now, When edits are waiting behind it, '
+      'Then they are still delivered in the same drain', () async {
+    final persistence = _ScriptedPersistence([
+      _pullWork(1),
+      _pushWork(2),
+      _pushWork(3),
+    ]);
+    final worker = SyncWorker(
+      target: SyncTargetId.testOnly,
+      persistence: persistence,
+      backend: _ScriptedBackend(failingPulls: 1),
+      scheduleWake: (_, _) {},
+    );
+
+    await worker.drain();
+
+    expect(persistence.failed, [1]);
+    expect(persistence.completed, [2, 3]);
+  });
+
+  test('Given a server that answers nothing, When both directions failed for '
+      'now, Then the drain ends instead of trying everything', () async {
+    final persistence = _ScriptedPersistence([
+      _pullWork(1),
+      _pushWork(2),
+      _pullWork(3),
+    ]);
+    final worker = SyncWorker(
+      target: SyncTargetId.testOnly,
+      persistence: persistence,
+      backend: _ScriptedBackend(failingPulls: 2, failingPushes: 1),
+      scheduleWake: (_, _) {},
+    );
+
+    await worker.drain();
+
+    expect(persistence.failed, [1, 2]);
+    expect(persistence.waiting.map((item) => item.id), [3]);
+  });
+
+  test('Given a drain about to fail for now, When a pull is asked for '
+      'meanwhile, Then the request is honored instead of dropped', () async {
+    final persistence = _ScriptedPersistence([_pullWork(1), _pullWork(2)]);
+    late final SyncWorker worker;
+    worker = SyncWorker(
+      target: SyncTargetId.testOnly,
+      persistence: persistence,
+      backend: _ScriptedBackend(
+        failingPulls: 2,
+        onPull: (attempt) {
+          if (attempt != 2) return;
+          persistence.waiting.add(_pullWork(3));
+          unawaited(worker.drain());
+        },
+      ),
+      scheduleWake: (_, _) {},
+    );
+
+    await worker.drain();
+
+    expect(persistence.failed, [1, 2]);
+    expect(persistence.completed, [3]);
+  });
+
   test(
     'Given durable work, When represented in memory, Then push and pull expose only valid capabilities',
     () {
@@ -3492,6 +3556,38 @@ void main() {
     },
   );
 
+  test('Given a change landing while a later page loads, When everything is '
+      'being read, Then the read starts over instead of failing', () async {
+    final invalidations =
+        StreamController<EntityProjectionChange<_Item>>.broadcast(sync: true);
+    addTearDown(invalidations.close);
+    final records = [_Item('A'), _Item('B'), _Item('C')];
+    var laterPages = 0;
+    final cache = LocalEntityQueryCache<_Item>.database(
+      invalidations: invalidations.stream,
+      loader: (spec, {required after, required limit}) async {
+        final offset = (after as _TestQueryCursor?)?.offset ?? 0;
+        if (offset > 0 && laterPages++ == 0) {
+          records.insert(0, _Item('New'));
+          invalidations.add(const EntityProjectionChange<_Item>.unknown());
+        }
+        final end = (offset + limit).clamp(0, records.length);
+        return EntityQueryPage(
+          items: records.sublist(offset, end),
+          hasMore: end < records.length,
+          nextCursor: _TestQueryCursor(end),
+        );
+      },
+    );
+    addTearDown(cache.dispose);
+    final query = cache.acquire(EntityQuerySpec(pageSize: 1));
+    addTearDown(query.dispose);
+
+    final items = await query.loadAll();
+
+    expect(items.map((item) => item.name), ['New', 'A', 'B', 'C']);
+  });
+
   test('complete query streams suppress partial database pages', () async {
     final invalidations =
         StreamController<EntityProjectionChange<_Item>>.broadcast(sync: true);
@@ -4101,6 +4197,137 @@ final class _PullPersistence implements SyncPersistence {
   Future<ServerSequence> readPullCursor(SyncTargetId target) async {
     expect(target, this.target);
     return ServerSequence(5);
+  }
+}
+
+PullSyncWorkItem _pullWork(int id) => PullSyncWorkItem(
+  target: SyncTargetId.testOnly,
+  id: id,
+  operationId: SyncOperationId(_workId('b', id)),
+  status: SyncWorkStatus.pending,
+  attemptCount: 0,
+  createdAt: DateTime.utc(2026, 7, 11),
+  nextAttemptAt: null,
+);
+
+PushSyncWorkItem _pushWork(int id) {
+  const descriptor = TestDescriptor<_Item>();
+  return PushSyncWorkItem(
+    target: SyncTargetId.testOnly,
+    id: id,
+    operation: CreatePushOperation(
+      operationId: SyncOperationId(_workId('b', id)),
+      identity: descriptor.parseIdentity(_workId('a', id)),
+      baseServerVersion: ServerVersion.zero,
+      localRevision: 1,
+      protocolVersion: descriptor.protocolVersion,
+      patch: EntityPatch.fromWire({'id': _workId('a', id), 'isActive': true}),
+    ),
+    pushKind: PushSyncWorkKind.statePatch,
+    status: SyncWorkStatus.pending,
+    attemptCount: 0,
+    createdAt: DateTime.utc(2026, 7, 11),
+    nextAttemptAt: null,
+  );
+}
+
+String _workId(String prefix, int id) =>
+    '${prefix}0000000-0000-7000-8000-${'$id'.padLeft(12, '0')}';
+
+/// Hands out [waiting] in order and records how each item ended.
+final class _ScriptedPersistence implements SyncPersistence {
+  _ScriptedPersistence(this.waiting);
+
+  final List<SyncWorkItem> waiting;
+  final completed = <int>[];
+  final failed = <int>[];
+
+  @override
+  Future<SyncWorkItem?> claimNext(SyncTargetId target) async =>
+      waiting.isEmpty ? null : waiting.removeAt(0);
+
+  @override
+  Future<void> completePull(PullSyncWorkItem item, PullResult result) async =>
+      completed.add(item.id);
+
+  @override
+  Future<void> completePush(PushSyncWorkItem item, PushResult result) async =>
+      completed.add(item.id);
+
+  @override
+  Future<SyncFailureOutcome> handleFailure(
+    SyncWorkItem item,
+    Object error,
+    StackTrace stackTrace,
+  ) async {
+    if (error is! RetryableSyncException) {
+      Error.throwWithStackTrace(error, stackTrace);
+    }
+    failed.add(item.id);
+    return SyncFailureOutcome(
+      continueDraining: false,
+      retryAt: DateTime.utc(2026, 7, 11, 12),
+    );
+  }
+
+  @override
+  Future<ServerSequence> readPullCursor(SyncTargetId target) async =>
+      ServerSequence.zero;
+}
+
+/// Leaves the first requests of each direction unanswered.
+final class _ScriptedBackend implements PushPullSyncAdapter {
+  _ScriptedBackend({
+    this.failingPulls = 0,
+    this.failingPushes = 0,
+    this.onPull,
+  });
+
+  final int failingPulls;
+  final int failingPushes;
+  final void Function(int attempt)? onPull;
+  int _pulls = 0;
+  int _pushes = 0;
+
+  static const _unanswered = RetryableSyncException(
+    code: 'request_timeout',
+    message: 'The server did not answer.',
+  );
+
+  @override
+  EntityGraphDefinition get definition =>
+      EntityGraphDefinition.single(const TestDescriptor<_Item>());
+
+  @override
+  Future<PullResult> pull({required ServerSequence afterSequence}) async {
+    _pulls++;
+    onPull?.call(_pulls);
+    if (_pulls <= failingPulls) throw _unanswered;
+    return PullResult(
+      requestedAfter: afterSequence,
+      changes: const [],
+      nextSequence: afterSequence,
+      hasMore: false,
+    );
+  }
+
+  @override
+  Future<PushResult> push(PushSyncWorkItem item) async {
+    if (++_pushes <= failingPushes) throw _unanswered;
+    final identity = item.operation.identity;
+    return PushResult(
+      canonicalChange: RemoteEntityChange(
+        identity: identity,
+        serverVersion: ServerVersion(1),
+        fields: RemoteEntityFields.decode(const TestDescriptor<_Item>(), {
+          'id': identity.rawId,
+          'isActive': true,
+          'serverVersion': 1,
+        }, complete: true),
+        serverSequence: ServerSequence(1),
+        sourceOperationId: item.operation.operationId,
+      ),
+    );
   }
 }
 

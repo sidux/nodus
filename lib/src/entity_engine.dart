@@ -4973,11 +4973,15 @@ final class LocalEntityGraphCoordinator
         )._provisionDetachedRoot(authenticatedPrincipalId, provisionedAt);
       }
     }
+    // One runtime owns this store, so a process or projection still marked as
+    // running was cut off with the runtime before it. Remote work keeps its
+    // lease: its request may still be answered.
     final now = clock.nowUtc().millisecondsSinceEpoch;
     await database.customStatement(
       "update local_entity_sync_work set status = 'retryableFailure', "
       "lease_until = null, next_attempt_at = null where status = 'processing' "
-      "and (lease_until is null or lease_until <= ?)",
+      "and (direction in ('process', 'projection') "
+      "or lease_until is null or lease_until <= ?)",
       [now],
     );
     await _refreshSyncState();

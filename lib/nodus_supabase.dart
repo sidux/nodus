@@ -611,7 +611,7 @@ final class SupabaseSyncBackend
     var session = _client.auth.currentSession;
     if (session != null && session.user.id == accountId && session.isExpired) {
       try {
-        await _client.auth.refreshSession();
+        await _bounded(_client.auth.refreshSession());
       } on AuthException catch (error) {
         throw RetryableSyncException(
           code: 'session_refresh_failed',
@@ -798,10 +798,17 @@ final class SupabaseSyncBackend
         code: 'unique_violation',
         message: error.message,
       ),
+      // Values the database can never store, such as text holding U+0000
+      // (`22P05`), fail the same way on every attempt.
+      '22001' ||
+      '22003' ||
+      '22007' ||
+      '22008' ||
       '22023' ||
+      '22P02' ||
+      '22P05' ||
       '23502' ||
-      '23514' ||
-      '22P02' => RejectedSyncException.validation(
+      '23514' => RejectedSyncException.validation(
         code: 'invalid_operation',
         message: error.message,
       ),
