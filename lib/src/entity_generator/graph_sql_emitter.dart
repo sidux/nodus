@@ -674,7 +674,7 @@ String _successionSql(EntityGraphSpec graph, EntitySpec target) {
   final treeOrder = parent == null
       ? ''
       : '\n    order by (select count(*) from '
-            'public.${_lineageFunction(target)}(root.${target.idField.columnName}))';
+            'public.${lineageFunction(target.tableName)}(root.${target.idField.columnName}))';
   final followsParent = parent == null
       ? ''
       : '\n    continue when exists (\n'
@@ -1023,6 +1023,8 @@ String _emitRelationshipAccessSql(EntityGraphSpec graph) {
       if (entity.lineageParentField case final parent?) ...[
         _lineageSql(entity, parent),
         _subtreeSql(entity, parent),
+        if (entity.collaborationInheritingParentField != null)
+          _ancestorOwnersSql(entity),
       ],
   ];
   for (final target in graph.entities.where(
@@ -1230,14 +1232,12 @@ for each row execute function public.$functionName();''',
   return sections.join('\n\n');
 }
 
-String _lineageFunction(EntitySpec entity) => '${entity.tableName}_lineage';
-
 /// The row and its ancestors, which share their access with it. Depth is
 /// capped so a corrupt cycle cannot make an access check unbounded. The row
 /// estimate says how short a lineage is: at the default of a thousand rows,
 /// an access check scans the memberships instead of looking them up.
 String _lineageSql(EntitySpec entity, FieldSpec parent) {
-  final function = _lineageFunction(entity);
+  final function = lineageFunction(entity.tableName);
   final id = entity.idField.columnName;
   return '''-- ${entity.className} rows share the access of their ancestors.
 
@@ -1262,6 +1262,29 @@ revoke all on function public.$function(uuid) from $supabaseApiRoles;''';
 
 /// How far a walk up or down a hierarchy goes, so a cycle cannot loop.
 const maxLineageDepth = 64;
+
+/// The other owners a row inheriting collaboration answers to: whoever owns
+/// a row above it. They hold no membership there, so every collaborator
+/// check, audience, and publication asks for them beside the memberships.
+String _ancestorOwnersSql(EntitySpec entity) {
+  final function = ancestorOwnersFunction(entity.tableName);
+  final id = entity.idField.columnName;
+  final owner = entity.ownerField.columnName;
+  return '''-- Owners of the ancestors of a ${entity.className} also collaborate on it.
+
+create or replace function public.$function(p_id uuid)
+returns setof uuid language sql stable security definer rows 1
+set search_path = '' as \$\$
+  select distinct ancestor.$owner
+  from public.${entity.tableName} node
+  join public.${entity.tableName} ancestor
+    on ancestor.$id in (select public.${lineageFunction(entity.tableName)}(node.$id))
+  where node.$id = p_id
+    and ancestor.$owner <> node.$owner;
+\$\$;
+
+revoke all on function public.$function(uuid) from $supabaseApiRoles;''';
+}
 
 /// Moving a subtree under another parent moves the access its old and new
 /// ancestors share, so both audiences receive snapshots or revocations.
@@ -1436,7 +1459,7 @@ String _accessTargetMatchExpression(
   // A relationship to an ancestor reaches a row that inherits its access.
   final matches = destination.target.accessInheritingParentField == null
       ? '= $entityId'
-      : 'in (select public.${_lineageFunction(destination.target)}($entityId))';
+      : 'in (select public.${lineageFunction(destination.target.tableName)}($entityId))';
   if (!destination.throughBridge) {
     return '$rowAlias.${field.columnName} $matches';
   }
@@ -1672,6 +1695,12 @@ List<String> _entityAudienceCandidates(
         'and $stateMatch '
         'and $memberAlias.${membership.deletedAtField!.columnName} is null',
       );
+      if (target.collaborationInheritingParentField != null) {
+        candidates.add(
+          'select public.${ancestorOwnersFunction(target.tableName)}'
+          '($entityId) as user_id',
+        );
+      }
     }
   }
   // The source of a link between two rows of one entity shares the linked
@@ -2281,8 +2310,9 @@ List<String> _principalIdQueries(
 }
 
 /// The set form of [_collaboratorByUserExpression]. Accepted members of a
-/// row whose collaboration descendants inherit reach its whole subtree; any
-/// other readable state reaches only the row it names.
+/// row whose collaboration descendants inherit reach its whole subtree, and
+/// its owner reaches what others own there; any other readable state reaches
+/// only the row it names.
 List<String> _collaboratorIdQueries(
   EntityGraphSpec graph,
   EntitySpec entity, {
@@ -2320,17 +2350,32 @@ List<String> _collaboratorIdQueries(
       '$member.${workflow.participant.columnName} = $_setUser and '
       '${write && collaboration.separatesEditors ? '$member.${collaboration.editPermissionField} and ' : ''}'
       '$member.${deletedAt.columnName} is null and ';
-  if (entity.collaborationInheritingParentField == null) {
-    return ['$memberships$state'];
-  }
+  final parent = entity.collaborationInheritingParentField;
+  if (parent == null) return ['$memberships$state'];
   final accepted = _workflowStatePredicate(
     status,
     collaboration,
     includeReadableStates: false,
   );
+  final id = entity.idField.columnName;
+  final owner = entity.ownerField.columnName;
+  final below = _sqlAlias('${aliasPrefix}_below');
+  final child = _sqlAlias('${aliasPrefix}_child');
+  final owned = _sqlAlias('${aliasPrefix}_owned');
+  // Every row under one the caller owns is reached from the first row on the
+  // way down that someone else owns.
+  final ownedAncestors =
+      'select $below.$id from public.${entity.tableName} $below '
+      'where $below.$owner <> $_setUser and $below.$id in ('
+      'select public.${_subtreeFunction(entity)}(array('
+      'select $child.$id from public.${entity.tableName} $owned '
+      'join public.${entity.tableName} $child '
+      'on $child.${parent.columnName} = $owned.$id '
+      'where $owned.$owner = $_setUser and $child.$owner <> $_setUser)))';
   return [
     'select public.${_subtreeFunction(entity)}(array($memberships$accepted))',
     if (state != accepted) '$memberships$state',
+    ownedAncestors,
   ];
 }
 
@@ -2433,6 +2478,14 @@ String _emitWorkflowCollaborationSql(EntityGraphSpec graph) {
       entityId: 'p_id',
       includeReadableStates: true,
     );
+    final ancestorOwner = switch (_ancestorOwnerExpression(
+      target,
+      entityId: 'p_id',
+      userExpression: 'auth.uid()',
+    )) {
+      null => '',
+      final owns => '\n    or $owns',
+    };
     final readByEditors = graph.entities.any(
       (entity) =>
           _editorReadTarget(entity)?.reference!.targetClassName ==
@@ -2512,7 +2565,7 @@ set search_path = '' as \$\$
       and $acceptedState
       and member.$column
       and member.${deletedAt.columnName} is null
-  );
+  )$ancestorOwner;
 \$\$;
 
 revoke all on function public.is_${target.tableName}_editor(uuid) from $supabaseApiRoles;
@@ -2615,7 +2668,7 @@ set search_path = '' as \$\$
       and member.${workflow.participant.columnName} = auth.uid()
       and $acceptedState
       and member.${deletedAt.columnName} is null
-  );
+  )$ancestorOwner;
 \$\$;
 
 create or replace function public.is_${target.tableName}_viewer(p_id uuid)
@@ -2627,7 +2680,7 @@ set search_path = '' as \$\$
       and member.${workflow.participant.columnName} = auth.uid()
       and $viewerState
       and member.${deletedAt.columnName} is null
-  );
+  )$ancestorOwner;
 \$\$;
 
 revoke all on function public.is_${target.tableName}_collaborator(uuid) from $supabaseApiRoles;
@@ -2716,7 +2769,7 @@ set search_path = '' as \$\$
       and member.${workflow.participant.columnName} = auth.uid()
       and $acceptedState
       and member.${deletedAt.columnName} is null
-  );
+  )$ancestorOwner;
 \$\$;
 
 revoke all on function public.is_${target.tableName}_collaborator(uuid) from $supabaseApiRoles;
@@ -2756,7 +2809,7 @@ revoke all on function public.$function() from $supabaseApiRoles;
 grant execute on function public.$function() to authenticated;''';
 }
 
-/// Publication for a [target] whose descendants count its accepted
+/// Publication for a [target] whose descendants count its owner and accepted
 /// collaborators as their own: one function publishing a row, everything it
 /// shares, and its descendants to one user; the membership trigger calling
 /// it; and a trigger moving a subtree's inherited collaborators with it.
@@ -2870,6 +2923,12 @@ ${_componentPublicationSql(graph, target, rowAlias: 'target_row', userExpression
 ${rowPublication(participant)}
 '''
       : '';
+  final owner = target.ownerField.columnName;
+  final movedLineages =
+      '''
+        select public.${lineageFunction(target.tableName)}(old.${parent.columnName})
+        union
+        select public.${lineageFunction(target.tableName)}(new.${parent.columnName})''';
   return '''-- Collaborators of a ${target.className} also collaborate on its descendants.
 
 create or replace function public.$publishRow(
@@ -2931,7 +2990,8 @@ after insert or update of ${[status, deletedAt, ?editPermission].join(', ')}
 on public.${membership.tableName}
 for each row execute function public.$publishMembership();
 
--- Moving a ${target.className} subtree moves the collaborators it inherits.
+-- Moving a ${target.className} subtree moves the collaborators it inherits,
+-- the owners of its ancestors included.
 
 create or replace function public.$moveFunction()
 returns trigger
@@ -2946,15 +3006,20 @@ begin
     return new;
   end if;
   for audience_user_id in
-    select distinct member.${workflow.participant.columnName}
+    select member.${workflow.participant.columnName}
     from public.${membership.tableName} member
     where member.${workflow.targetReference.columnName} in (
-        select public.${_lineageFunction(target)}(old.${parent.columnName})
-        union
-        select public.${_lineageFunction(target)}(new.${parent.columnName})
+$movedLineages
       )
       and member.$status = $accepted
       and member.$deletedAt is null
+    union
+    select ancestor.$owner
+    from public.${target.tableName} ancestor
+    where ancestor.$id in (
+$movedLineages
+      )
+      and ancestor.$owner <> new.$owner
   loop
     perform public.$publishRow(new.$id, audience_user_id);
   end loop;
@@ -3546,13 +3611,34 @@ String _collaboratorByUserExpression(
     entityId: entityId,
     includeReadableStates: includeReadableStates && !write,
   );
-  return 'exists (select 1 from public.${membership.tableName} member '
+  final membershipMatch =
+      'exists (select 1 from public.${membership.tableName} member '
       'where $targetMatch '
       'and member.${workflow.participant.columnName} = $userExpression '
       'and $stateMatch '
       '${write && collaboration.separatesEditors ? 'and member.${collaboration.editPermissionField} ' : ''}'
       'and member.${deletedAt.columnName} is null)';
+  return switch (_ancestorOwnerExpression(
+    entity,
+    entityId: entityId,
+    userExpression: userExpression,
+  )) {
+    null => membershipMatch,
+    final owns => '($membershipMatch or $owns)',
+  };
 }
+
+/// Whether [userExpression] owns a row above [entityId], which makes them its
+/// collaborator with edit rights; null when the entity does not inherit
+/// collaboration.
+String? _ancestorOwnerExpression(
+  EntitySpec entity, {
+  required String entityId,
+  required String userExpression,
+}) => entity.collaborationInheritingParentField == null
+    ? null
+    : '$userExpression in (select public.'
+          '${ancestorOwnersFunction(entity.tableName)}($entityId))';
 
 /// Matches active workflow members, or every readable state when the caller
 /// derives visibility that must equal the collaboration target's own select.
@@ -3566,8 +3652,9 @@ String _workflowStatePredicate(
 
 /// The memberships of [memberAlias] granting collaboration on [entityId], as
 /// a target match and a state match. A row inheriting collaboration is also
-/// shared by accepted members of its ancestors; any other readable state,
-/// such as a pending invitation, reveals only the row it names.
+/// shared by accepted members of its ancestors, whose owners
+/// [_ancestorOwnerExpression] adds; any other readable state, such as a
+/// pending invitation, reveals only the row it names.
 (String, String) _membershipMatch(
   EntitySpec target,
   CollaborationSpec collaboration,
@@ -3592,7 +3679,7 @@ String _workflowStatePredicate(
     includeReadableStates: false,
   );
   return (
-    '$targetColumn in (select public.${_lineageFunction(target)}($entityId))',
+    '$targetColumn in (select public.${lineageFunction(target.tableName)}($entityId))',
     state == accepted
         ? accepted
         : '($accepted or ($targetColumn = $entityId and $state))',

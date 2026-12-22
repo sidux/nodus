@@ -347,13 +347,22 @@ String relationshipSelectIdsFunction(String tableName) =>
     '${tableName}_relationship_select_ids';
 
 /// The set-returning function holding the ids of [tableName] rows the caller
-/// collaborates on as an accepted member.
+/// collaborates on as an accepted member or, where collaboration is
+/// inherited, as the owner of a row above them.
 String collaboratorIdsFunction(String tableName) =>
     '${tableName}_collaborator_ids';
 
 /// The set-returning function holding the ids of [tableName] rows the caller
 /// reads as a member in any readable state.
 String viewerIdsFunction(String tableName) => '${tableName}_viewer_ids';
+
+/// The function giving a [tableName] row and the rows above it.
+String lineageFunction(String tableName) => '${tableName}_lineage';
+
+/// The function giving the owners of the rows above a [tableName] row, other
+/// than its own owner, who collaborate on it.
+String ancestorOwnersFunction(String tableName) =>
+    '${tableName}_ancestor_owners';
 
 /// Row [idExpression] is in the set [function] returns. A row policy
 /// evaluates the set once per statement, instead of walking memberships,
@@ -2398,6 +2407,7 @@ end if;''';
       spec,
       "(current_operation ->> 'entityId')::uuid",
     ),
+    movedIdExpression: "(current_operation ->> 'entityId')::uuid",
     indent: '',
   );
   final maximum = GeneratedOrderRanks.upperBoundaryValue;
@@ -3254,6 +3264,7 @@ void _emitEntityFunctions(
             spec,
             'p_patch',
             rowOwnerExpression: _currentRowOwnerExpression(spec, 'p_id'),
+            movedIdExpression: 'p_id',
             indent: '  ',
           ),
         )
@@ -4124,11 +4135,18 @@ String _currentRowOwnerExpression(EntitySpec spec, String idExpression) =>
 /// that is an access target shares its row with the readers of this row, so
 /// only the target's owner, or a writer keeping the target with the row's
 /// owner, may name it: reading a row never grants sharing it onward.
+///
+/// [movedIdExpression] is the existing row being written, if any. Everyone
+/// above a row inheriting collaboration shares it, so a writer who does not
+/// own it may only move it under rows of its owner or of the owners already
+/// above it. Otherwise a collaborator could take the row under one of their
+/// own and keep it once their access ends.
 String _referenceValidation(
   EntitySpec spec,
   String patchExpression, {
   required String rowOwnerExpression,
   required String indent,
+  String? movedIdExpression,
 }) {
   final lines = <String>[];
   for (final field in spec.fields) {
@@ -4160,6 +4178,15 @@ String _referenceValidation(
               'from public.${reference.targetTableName} target '
               'where target.${EntityConventions.idColumnName} = $id) '
               '= $rowOwnerExpression)'
+        : movedIdExpression != null &&
+              field == spec.collaborationInheritingParentField
+        ? '($readable) and ($rowOwnerExpression = auth.uid() or not exists ('
+              'select 1 from public.${spec.tableName} above where '
+              'above.${spec.idField.columnName} in (select public.'
+              '${lineageFunction(spec.tableName)}($id)) and '
+              'above.${spec.ownerField.columnName} <> $rowOwnerExpression and '
+              'above.${spec.ownerField.columnName} not in (select public.'
+              '${ancestorOwnersFunction(spec.tableName)}($movedIdExpression))))'
         : readable;
     lines
       ..add(

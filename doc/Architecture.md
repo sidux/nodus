@@ -1673,13 +1673,16 @@ descendants to the owner of their parent. A hierarchy of a workflow
 collaborative entity may also declare `inheritsCollaboration`: an accepted
 collaborator of a row then collaborates on every descendant with the edit
 permission held on that ancestor, and the most permissive of direct and
-inherited membership applies. Other readable states, such as a pending
+inherited membership applies. The owner of a row collaborates the same way,
+with edit rights, on every descendant someone else owns: what a member adds
+below a shared goal is never hidden from the goal's owner. Other readable
+states, such as a pending
 invitation, reveal only the row they name. The same lineage helper resolves
 membership in every collaborator check, audience, and publication, and its
 depth-capped downward counterpart in the access sets of select policies; a change
 of membership publishes the whole subtree to that member, and moving a
-subtree publishes it to the collaborators of its old and new ancestors.
-Feature code MUST NOT reconstruct descendants from a bounded
+subtree publishes it to the collaborators and owners of its old and new
+ancestors. Feature code MUST NOT reconstruct descendants from a bounded
 identity map or issue its own recursive lifecycle loop.
 
 Relationship mutation MUST enforce source and target existence, ownership or
@@ -1693,7 +1696,10 @@ it: the generated push accepts the reference only when the caller owns the
 target or the target belongs to the row's owner. A collaborator therefore adds
 their own work to a shared goal, or moves the owner's work between the owner's
 goals, but never links the owner's work under a goal of their own, where it
-would gain editors the owner did not choose and outlive their access.
+would gain editors the owner did not choose and outlive their access. For the
+same reason a collaborator moves a row whose hierarchy `inheritsCollaboration`
+only under rows of its owner or of someone who already owns a row above it;
+its owner moves it under any row they can write.
 
 Composition is a first-class aggregate relationship, not a specially named
 ordinary reference. For:

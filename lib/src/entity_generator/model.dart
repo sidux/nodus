@@ -589,7 +589,8 @@ final class EntitySpec {
       )
       .firstOrNull;
 
-  /// The hierarchy parent whose accepted collaborators descendants share.
+  /// The hierarchy parent whose owner and accepted collaborators
+  /// collaborate on its descendants.
   FieldSpec? get collaborationInheritingParentField => fields
       .where(
         (field) =>

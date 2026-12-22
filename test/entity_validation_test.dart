@@ -5341,6 +5341,38 @@ abstract class HelperReview implements OwnedBy<HelperReview, Account> {
                 ),
             'editor check spans the lineage',
           ),
+          // The owner of an ancestor edits what its members add below it.
+          contains(
+            'create or replace function public.goals_ancestor_owners(p_id uuid)\n'
+            'returns setof uuid language sql stable security definer rows 1\n'
+            "set search_path = '' as \$\$\n"
+            '  select distinct ancestor.owner_id\n'
+            '  from public.goals node\n'
+            '  join public.goals ancestor\n'
+            '    on ancestor.id in (select public.goals_lineage(node.id))\n'
+            '  where node.id = p_id\n'
+            '    and ancestor.owner_id <> node.owner_id;',
+          ),
+          for (final check in ['viewer', 'collaborator', 'editor'])
+            predicate<String>(
+              (sql) =>
+                  _sqlFunctionBody(
+                    sql,
+                    'public.is_goals_$check(p_id uuid)',
+                  ).contains(
+                    ')\n    or auth.uid() in '
+                    '(select public.goals_ancestor_owners(p_id))',
+                  ),
+              '$check check spans the owners above a goal',
+            ),
+          predicate<String>(
+            (sql) => _sqlIdSetBody(sql, 'goals_collaborator_ids').contains(
+              'where membership_owned.owner_id = '
+              '(select auth.uid()) and membership_child.owner_id <> '
+              '(select auth.uid())',
+            ),
+            'the access set holds what others own under an owned goal',
+          ),
           predicate<String>(
             (sql) => _sqlFunctionBody(sql, 'public.is_goals_viewer(p_id uuid)')
                 .contains(
@@ -5377,6 +5409,10 @@ abstract class HelperReview implements OwnedBy<HelperReview, Account> {
             '        select public.goals_lineage(new.parent_goal_id)',
           ),
           contains(
+            '    select ancestor.owner_id\n'
+            '    from public.goals ancestor\n',
+          ),
+          contains(
             'create trigger goals_parent_goal_id_publish_collaboration\n'
             'after update of parent_goal_id\n'
             'on public.goals',
@@ -5394,6 +5430,42 @@ abstract class HelperReview implements OwnedBy<HelperReview, Account> {
         ]),
       );
     });
+
+    for (final (ordered, moved, parent) in [
+      (false, 'p_id', "(p_patch ->> 'parentGoalId')::uuid"),
+      (
+        true,
+        "(current_operation ->> 'entityId')::uuid",
+        "(current_operation -> 'patch' -> 'targetScope' ->> "
+            "'parentGoalId')::uuid",
+      ),
+    ]) {
+      test(
+        'keep a collaborator from taking the '
+        '${ordered ? 'ordered ' : ''}goal of someone else under their own',
+        () async {
+          final sources = _reviewedTaskSources(blockedTransition: null)
+            ..['nodus|lib/goal.dart'] = _nestedGoalSource(
+              ordered: ordered,
+              reparent: true,
+            );
+          final owner =
+              '(select current_owner.owner_id from public.goals current_owner '
+              'where current_owner.id = $moved)';
+
+          await expectSql(
+            sources,
+            contains(
+              'and ($owner = auth.uid() or not exists (select 1 from '
+              'public.goals above where above.id in (select '
+              'public.goals_lineage($parent)) and above.owner_id <> $owner and '
+              'above.owner_id not in (select '
+              'public.goals_ancestor_owners($moved)))))',
+            ),
+          );
+        },
+      );
+    }
 
     test('reject inherited collaboration outside a hierarchy', () async {
       final errors = await generationErrors(
@@ -5464,11 +5536,12 @@ abstract class ReviewTaskLink implements OwnedBy<ReviewTaskLink, Account> {
         ..['nodus|lib/goal_step.dart'] = _goalStepSource();
 
       const ownReaders =
-          '_goal_id_readers.owner_id = auth.uid() or exists (select 1 from '
+          '_goal_id_readers.owner_id = auth.uid() or (exists (select 1 from '
           'public.goal_members member where member.goal_id in (select '
           'public.goals_lineage(access_path_0_goal_id_readers.id)) and '
           "member.member_id = auth.uid() and member.status = 'accepted' and "
-          'member.deleted_at is null)';
+          'member.deleted_at is null) or auth.uid() in (select '
+          'public.goals_ancestor_owners(access_path_0_goal_id_readers.id)))';
       await expectSql(
         sources,
         allOf([
@@ -11609,7 +11682,12 @@ abstract class Task implements OwnedBy<Task, Account>, SoftDeletable {
 ''';
 
 /// A goal whose subgoals count its collaborators as their own.
-String _nestedGoalSource({bool hierarchy = true, bool collaboration = true}) =>
+String _nestedGoalSource({
+  bool hierarchy = true,
+  bool collaboration = true,
+  bool ordered = false,
+  bool reparent = false,
+}) =>
     '''
 import 'package:nodus/nodus.dart';
 import 'package:nodus/account.dart';
@@ -11618,8 +11696,9 @@ import 'package:nodus/membership_status.dart';
 @Entity(
   cardinality: Cardinality.bounded,
   ${collaboration ? "collaboration: CollaborationAccess.workflow(additionalReadableStates: [MembershipStatus.pending], editPermissionField: 'can_edit')," : ''}
+  ${ordered ? 'orderScope: [#parentGoalId],' : ''}
 )
-abstract class Goal implements OwnedBy<Goal, Account>, SoftDeletable {
+abstract class Goal implements OwnedBy<Goal, Account>, SoftDeletable${ordered ? ', Ordered' : ''} {
   @Reference(
     inverse: 'subgoals',
     onDelete: ReferenceDeleteAction.cascade,
@@ -11629,6 +11708,8 @@ abstract class Goal implements OwnedBy<Goal, Account>, SoftDeletable {
   abstract final LocalId<Goal>? parentGoalId;
 
   abstract final String title;
+
+  ${reparent ? '@Action() Future<void> reparent({required LocalId<Goal>? parentGoalId});' : ''}
 }
 ''';
 

@@ -816,13 +816,16 @@ final class Reference {
   final bool inheritsAccess;
 
   /// Whether a [hierarchy] child counts the accepted collaborators of its
-  /// ancestors as its own, with the edit permission they hold there.
+  /// ancestors as its own, with the edit permission they hold there, and the
+  /// owners of its ancestors as collaborators who may edit.
   ///
   /// Members of a shared goal then work on its subgoals at any depth, and on
-  /// everything those subgoals share. Only accepted membership is inherited:
-  /// a pending invitation reveals its own row only. When a row has direct and
+  /// everything those subgoals share, while the goal's owner works on the
+  /// subgoals its members add. Only accepted membership is inherited: a
+  /// pending invitation reveals its own row only. When a row has direct and
   /// inherited membership, the most permissive applies. Moving a subtree
-  /// moves its collaborators with it, and a retiring owner's tree passes with
+  /// moves its collaborators with it, so a collaborator may not move someone
+  /// else's row under one of their own. A retiring owner's tree passes with
   /// its root. Requires workflow [CollaborationAccess] on the entity.
   final bool inheritsCollaboration;
 
