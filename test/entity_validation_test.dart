@@ -4334,7 +4334,9 @@ abstract class Project implements OwnedBy<Project, Account> {}
             contains("changes.entity_type = 'ProjectDependency'"),
             contains(
               'cross join lateral (select (entity.owner_id = p_user_id or '
-              '(exists (select 1 from public.projects access_project_id',
+              '(case when entity.project_id = p_target_id then '
+              'p_target_readable else exists (select 1 from public.projects '
+              'access_project_id',
             ),
             contains(
               'case when dependent_access.readable then to_jsonb(entity) '
@@ -5241,7 +5243,7 @@ abstract class HelperReview implements OwnedBy<HelperReview, Account> {
             allOf([
               contains(
                 'create or replace function public.tasks_lineage(p_id uuid)\n'
-                'returns setof uuid language sql stable security definer',
+                'returns setof uuid language sql stable security definer rows 4',
               ),
               contains('where lineage.depth < 64'),
               contains(
@@ -5553,24 +5555,28 @@ abstract class ReviewTaskLink implements OwnedBy<ReviewTaskLink, Account> {
       await expectSql(
         _reviewedTaskSources(blockedTransition: null)
           ..['nodus|lib/goal_step.dart'] = _goalStepSource(),
-        predicate<String>(
-          (sql) =>
-              _sqlFunctionBody(
-                sql,
-                'public.publish_goal_members_access()\nreturns trigger',
-              ).contains(
+        predicate<String>((sql) {
+          final body = _sqlFunctionBody(
+            sql,
+            'public.publish_goal_members_access()\nreturns trigger',
+          );
+          return body.contains(
                 '  perform public.publish_goals_reference_access(\n'
                 '    new.goal_id,\n'
-                '    new.member_id\n'
+                '    new.member_id,\n'
+                '    exists (select 1 from public.goals shared_target where '
+                'shared_target.id = new.goal_id and '
+                '(shared_target.owner_id = new.member_id or ',
+              ) &&
+              body.contains(
                 '  );\n'
                 '  perform public.publish_goals_relationship_access(\n'
                 '    link.step_id, new.member_id\n'
                 '  )\n'
                 '  from public.goal_steps link\n'
                 '  where link.goal_id = new.goal_id and link.active',
-              ),
-          'an accepted member is sent the linked goals',
-        ),
+              );
+        }, 'an accepted member is sent the linked goals'),
       );
       // Invited members read the goal they are invited to, and nothing it
       // links to.
@@ -5578,49 +5584,63 @@ abstract class ReviewTaskLink implements OwnedBy<ReviewTaskLink, Account> {
         _reviewedTaskSources(blockedTransition: null)
           ..['nodus|lib/goal.dart'] = _invitingGoalSource
           ..['nodus|lib/goal_step.dart'] = _goalStepSource(),
-        predicate<String>(
-          (sql) =>
-              _sqlFunctionBody(
-                sql,
-                'public.publish_goal_members_access()\nreturns trigger',
-              ).contains(
+        predicate<String>((sql) {
+          final body = _sqlFunctionBody(
+            sql,
+            'public.publish_goal_members_access()\nreturns trigger',
+          );
+          return body.contains(
                 '  if was_active is distinct from is_active or was_editor is '
                 'distinct from is_editor then\n'
                 '    perform public.publish_goals_reference_access(\n'
                 '      new.goal_id,\n'
-                '      new.member_id\n'
+                '      new.member_id,\n'
+                '      exists (select 1 from public.goals shared_target where '
+                'shared_target.id = new.goal_id and '
+                '(shared_target.owner_id = new.member_id or ',
+              ) &&
+              // An invitation reads the goal alone.
+              !body.contains("member.status in ('pending', 'accepted')") &&
+              body.contains(
                 '    );\n'
                 '    perform public.publish_goals_relationship_access(\n'
                 '      link.step_id, new.member_id\n'
                 '    )\n'
                 '    from public.goal_steps link\n'
                 '    where link.goal_id = new.goal_id and link.active',
-              ),
-          'only a change of accepted membership sends the linked goals',
-        ),
+              );
+        }, 'only a change of accepted membership sends the linked goals'),
       );
       // Collaborators the owner names directly.
       await expectSql(
         _sources(_sharedProjectSource, fileName: 'project.dart')
           ..['nodus|lib/account.dart'] = 'final class Account {}'
           ..['nodus|lib/project_step.dart'] = _projectStepSource,
-        predicate<String>(
-          (sql) =>
-              _sqlFunctionBody(
-                sql,
-                'public.publish_project_members_reference_access()\n'
-                'returns trigger',
-              ).contains(
-                '  perform public.publish_projects_reference_access('
-                'target_id, user_id);\n'
+        predicate<String>((sql) {
+          final body = _sqlFunctionBody(
+            sql,
+            'public.publish_project_members_reference_access()\n'
+            'returns trigger',
+          );
+          return body.contains(
+                '  perform public.publish_projects_reference_access(\n'
+                '    target_id,\n'
+                '    user_id,\n'
+                '    exists (select 1 from public.projects shared_target where '
+                'shared_target.id = '
+                'publish_project_members_reference_access.target_id and '
+                '(shared_target.owner_id = '
+                'publish_project_members_reference_access.user_id or ',
+              ) &&
+              body.contains(
+                '  );\n'
                 '  perform public.publish_projects_relationship_access(\n'
                 '    link.step_id, user_id\n'
                 '  )\n'
                 '  from public.project_steps link\n'
                 '  where link.project_id = target_id and link.active',
-              ),
-          'a named collaborator is sent the linked projects',
-        ),
+              );
+        }, 'a named collaborator is sent the linked projects'),
       );
     });
 
@@ -5889,12 +5909,14 @@ abstract class NoteEvent implements OwnedBy<NoteEvent, Account> {
               contains(
                 'perform public.publish_tasks_reference_access(\n'
                 '    p_target_id,\n'
-                '    p_user_id',
+                '    p_user_id,\n'
+                '    target_readable',
               ),
               contains(
                 'perform public.publish_notes_reference_access(\n'
                 '    p_target_id,\n'
-                '    p_user_id',
+                '    p_user_id,\n'
+                '    target_readable',
               ),
               predicate<String>(
                 (sql) =>
@@ -5903,7 +5925,10 @@ abstract class NoteEvent implements OwnedBy<NoteEvent, Account> {
                         .every((match) => match.group(1)!.length <= 63),
                 'keeps every generated PostgreSQL alias within 63 bytes',
               ),
-              contains('cross join lateral (select'),
+              // An event reads as its note does, which the caller knows.
+              contains(
+                'cross join lateral (select (p_target_readable) as readable)',
+              ),
               contains('.task_id = new.task_id'),
               isNot(
                 contains(
@@ -9755,8 +9780,9 @@ abstract class GoalRequirement
               contains(
                 'perform public.publish_goals_reference_access(\n'
                 '    new.goal_id,\n'
-                '    new.member_id\n'
-                '  );',
+                '    new.member_id,\n'
+                '    exists (select 1 from public.goals shared_target where '
+                'shared_target.id = new.goal_id and ',
               ),
               isNot(contains("commandName <> 'setCollaborator'")),
               contains(

@@ -4333,6 +4333,10 @@ where public.local_entity_last_quoted_sequence(result) >= $stagedChangeSequenceF
 -- Commits this transaction's staged changes up to p_through, or all of them,
 -- and rewrites every receipt quoting them. Returns each staged sequence it
 -- committed or rewrote with its committed one.
+--
+-- A transaction stages its changes in order, so nodus.committed_through keeps
+-- the last one it committed: starting there spares each call the index entries
+-- of every change before it, which stay until the transaction ends.
 create or replace function public.commit_local_entity_changes(
   p_through bigint default null
 ) returns jsonb
@@ -4342,6 +4346,10 @@ set search_path = ''
 as \$\$
 declare
   through bigint := coalesce(p_through, 9223372036854775807);
+  committed_through bigint := coalesce(
+    nullif(pg_catalog.current_setting('nodus.committed_through', true), '')::bigint,
+    0
+  );
   staged bigint[];
   committed bigint[] := '{}';
   quoted bigint[];
@@ -4352,7 +4360,8 @@ begin
   select coalesce(pg_catalog.array_agg(changes.sequence order by changes.sequence), '{}')
   into staged
   from public.local_entity_changes changes
-  where changes.sequence between $stagedChangeSequenceFloor and through;
+  where changes.sequence
+    between greatest(committed_through + 1, $stagedChangeSequenceFloor) and through;
   select coalesce(pg_catalog.array_agg(distinct quote.sequence), '{}')
   into quoted
   from public.local_entity_operation_receipts receipt
@@ -4377,6 +4386,12 @@ begin
   if pg_catalog.cardinality(staged) = 0 then
     committed_sequence := pg_catalog.nextval(
       pg_catalog.pg_get_serial_sequence('public.local_entity_changes', 'sequence')
+    );
+  else
+    perform pg_catalog.set_config(
+      'nodus.committed_through',
+      staged[pg_catalog.cardinality(staged)]::text,
+      true
     );
   end if;
   -- A quoted change superseded within its transaction has no row left, and
@@ -4421,7 +4436,12 @@ security definer
 set search_path = ''
 as \$\$
 begin
-  perform public.commit_local_entity_changes(new.sequence);
+  if new.sequence > coalesce(
+    nullif(pg_catalog.current_setting('nodus.committed_through', true), '')::bigint,
+    0
+  ) then
+    perform public.commit_local_entity_changes(new.sequence);
+  end if;
   return null;
 end;
 \$\$;

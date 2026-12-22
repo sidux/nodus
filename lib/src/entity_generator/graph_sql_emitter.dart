@@ -1135,7 +1135,7 @@ ${_componentPublicationSql(graph, target, rowAlias: 'target_row', userExpression
     not target_readable,
     ${_publishedRecord(target, 'target_row', readable: 'target_readable')}
   );
-$editorRows$descendants${propagatesReferenceAccess ? '  perform public.publish_${target.tableName}_reference_access(\n    p_target_id,\n    p_user_id\n  );' : ''}
+$editorRows$descendants${propagatesReferenceAccess ? '  perform public.publish_${target.tableName}_reference_access(\n    p_target_id,\n    p_user_id,\n    target_readable\n  );' : ''}
   return;
 end;
 \$\$;
@@ -1233,14 +1233,16 @@ for each row execute function public.$functionName();''',
 String _lineageFunction(EntitySpec entity) => '${entity.tableName}_lineage';
 
 /// The row and its ancestors, which share their access with it. Depth is
-/// capped so a corrupt cycle cannot make an access check unbounded.
+/// capped so a corrupt cycle cannot make an access check unbounded. The row
+/// estimate says how short a lineage is: at the default of a thousand rows,
+/// an access check scans the memberships instead of looking them up.
 String _lineageSql(EntitySpec entity, FieldSpec parent) {
   final function = _lineageFunction(entity);
   final id = entity.idField.columnName;
   return '''-- ${entity.className} rows share the access of their ancestors.
 
 create or replace function public.$function(p_id uuid)
-returns setof uuid language sql stable security definer
+returns setof uuid language sql stable security definer rows 4
 set search_path = '' as \$\$
   with recursive lineage(id, parent_id, depth) as (
     select node.$id, node.${parent.columnName}, 0
@@ -2480,11 +2482,18 @@ String _emitWorkflowCollaborationSql(EntityGraphSpec graph) {
       targetId: 'new.${workflow.targetReference.columnName}',
       userExpression: 'new.${workflow.participant.columnName}',
     );
+    final sharedReadable = _readableByIdSql(
+      graph,
+      target,
+      targetId: 'new.${workflow.targetReference.columnName}',
+      userExpression: 'new.${workflow.participant.columnName}',
+    );
     final conditionalReferencePropagation = propagatesReferenceAccess
         ? '''  if was_active is distinct from is_active$editorChanged then
     perform public.publish_${target.tableName}_reference_access(
       new.${workflow.targetReference.columnName},
-      new.${workflow.participant.columnName}
+      new.${workflow.participant.columnName},
+      $sharedReadable
     );
 ${_indented(linkedRows)}  end if;'''
         : '';
@@ -2685,7 +2694,7 @@ ${_componentPublicationSql(graph, target, rowAlias: 'target_row', userExpression
     not is_active,
     to_jsonb(target_row)
   );
-${propagatesReferenceAccess ? '  perform public.publish_${target.tableName}_reference_access(\n    new.${workflow.targetReference.columnName},\n    new.${workflow.participant.columnName}\n  );\n$linkedRows' : ''}
+${propagatesReferenceAccess ? '  perform public.publish_${target.tableName}_reference_access(\n    new.${workflow.targetReference.columnName},\n    new.${workflow.participant.columnName},\n    $sharedReadable\n  );\n$linkedRows' : ''}
   return new;
 end;
 \$\$;
@@ -2771,12 +2780,20 @@ String _inheritedCollaborationPublicationSql(
   final moveFunction =
       'publish_${target.tableName}_${parent.columnName}_collaboration';
 
+  String rowReadable(
+    String userExpression, {
+    required bool includeReadableStates,
+  }) => _readableByUserExpression(
+    graph,
+    target,
+    rowAlias: 'target_row',
+    userExpression: userExpression,
+    includeReadableStates: includeReadableStates,
+  );
+
   String rowPublication(String userExpression) {
-    final readableRow = _readableByUserExpression(
-      graph,
-      target,
-      rowAlias: 'target_row',
-      userExpression: userExpression,
+    final readableRow = rowReadable(
+      userExpression,
       includeReadableStates: true,
     );
     return '''  target_readable := $readableRow;
@@ -2799,10 +2816,12 @@ ${_componentPublicationSql(graph, target, rowAlias: 'target_row', userExpression
   );''';
   }
 
+  // A pending invitation reads the row without reading what it shares.
   final references = propagatesReferenceAccess
       ? '  perform public.publish_${target.tableName}_reference_access(\n'
             '    p_target_id,\n'
-            '    p_user_id\n'
+            '    p_user_id,\n'
+            '    ${rowReadable('p_user_id', includeReadableStates: false)}\n'
             '  );\n'
             '${_linkedRowsPublicationSql(graph, target, targetId: 'p_target_id', userExpression: 'p_user_id')}'
       : '';
@@ -3002,6 +3021,12 @@ String _emitReferenceAccessPropagationSql(EntityGraphSpec graph) {
         dependent,
         rowAlias: 'entity',
         userExpression: 'p_user_id',
+        resolvedTarget: (
+          target: target,
+          id: 'p_target_id',
+          readable: 'p_target_readable',
+          referencedByEveryRow: fields.length == 1,
+        ),
       );
       for (final (field, component) in _publishedCompositions(
         graph,
@@ -3074,11 +3099,14 @@ String _emitReferenceAccessPropagationSql(EntityGraphSpec graph) {
         ? _emitDirectReferenceAccessTrigger(graph, target, functionName)
         : '';
     sections.add(
-      '''-- Reference-derived access propagation for ${target.className}.
+      '''-- Reference-derived access propagation for ${target.className}. The caller
+-- says whether the user reads the target, which every dependent row would
+-- otherwise work out again.
 
 create or replace function public.$functionName(
   p_target_id uuid,
-  p_user_id uuid
+  p_user_id uuid,
+  p_target_readable boolean
 ) returns void
 language plpgsql
 security definer
@@ -3090,7 +3118,7 @@ $body  return;
 end;
 \$\$;
 
-revoke all on function public.$functionName(uuid, uuid) from $supabaseApiRoles;$directTrigger''',
+revoke all on function public.$functionName(uuid, uuid, boolean) from $supabaseApiRoles;$directTrigger''',
     );
   }
   return sections.join('\n\n');
@@ -3180,6 +3208,13 @@ String _emitDirectReferenceAccessTrigger(
   final collaboration = target.security.collaboration!;
   final triggerFunction =
       'publish_${collaboration.membershipTable}_reference_access';
+  // Qualified, so the variables never read as columns of the queried tables.
+  final targetReadable = _readableByIdSql(
+    graph,
+    target,
+    targetId: '$triggerFunction.target_id',
+    userExpression: '$triggerFunction.user_id',
+  );
   return '''
 
 create or replace function public.$triggerFunction()
@@ -3209,7 +3244,11 @@ begin
   user_id := case when tg_op = 'DELETE'
     then old.${collaboration.userForeignKey}
     else new.${collaboration.userForeignKey} end;
-  perform public.$publicationFunction(target_id, user_id);
+  perform public.$publicationFunction(
+    target_id,
+    user_id,
+    $targetReadable
+  );
 ${_linkedRowsPublicationSql(graph, target, targetId: 'target_id', userExpression: 'user_id')}  if tg_op = 'DELETE' then return old; else return new; end if;
 end;
 \$\$;
@@ -3223,6 +3262,34 @@ on public.${collaboration.membershipTable}
 for each row execute function public.$triggerFunction();''';
 }
 
+/// A row of [target], named by the SQL expression [id], whose readability the
+/// SQL expression [readable] already holds. With [referencedByEveryRow], every
+/// evaluated row references it.
+typedef _ResolvedTarget = ({
+  EntitySpec target,
+  String id,
+  String readable,
+  bool referencedByEveryRow,
+});
+
+/// Whether [userExpression] reads the row of [target] that [targetId] names.
+String _readableByIdSql(
+  EntityGraphSpec graph,
+  EntitySpec target, {
+  required String targetId,
+  required String userExpression,
+}) {
+  const alias = 'shared_target';
+  final readable = _readableByUserExpression(
+    graph,
+    target,
+    rowAlias: alias,
+    userExpression: userExpression,
+  );
+  return 'exists (select 1 from public.${target.tableName} $alias where '
+      '$alias.${target.idField.columnName} = $targetId and ($readable))';
+}
+
 /// Users reaching [entity] through its select grants. A [write] narrows
 /// collaborators to editors so the reach can authorize derived writes.
 String _readableByUserExpression(
@@ -3232,6 +3299,7 @@ String _readableByUserExpression(
   required String userExpression,
   bool includeReadableStates = false,
   bool write = false,
+  _ResolvedTarget? resolvedTarget,
 }) {
   final expressions = entity.security.grants
       .where((grant) => grant.operation == RlsOperation.select)
@@ -3244,6 +3312,7 @@ String _readableByUserExpression(
           userExpression: userExpression,
           includeReadableStates: includeReadableStates,
           write: write,
+          resolvedTarget: resolvedTarget,
         ),
       )
       .toSet();
@@ -3287,7 +3356,7 @@ String _readableByUserExpression(
   // A personal row is read only while its owner reads its source.
   if (entity.security.guardsWithReferenceAccess(RlsOperation.select)) {
     return '($readers) and '
-        '(${_referencesByUserExpression(graph, entity, rowAlias: rowAlias, userExpression: userExpression)})';
+        '(${_referencesByUserExpression(graph, entity, rowAlias: rowAlias, userExpression: userExpression, resolvedTarget: resolvedTarget)})';
   }
   return readers;
 }
@@ -3332,6 +3401,7 @@ String _principalByUserExpression(
   required String userExpression,
   bool includeReadableStates = false,
   bool write = false,
+  _ResolvedTarget? resolvedTarget,
 }) => switch (principal) {
   RlsPrincipal.owner =>
     '$rowAlias.${entity.ownerField.columnName} = $userExpression',
@@ -3353,6 +3423,7 @@ String _principalByUserExpression(
     rowAlias: rowAlias,
     userExpression: userExpression,
     write: write,
+    resolvedTarget: resolvedTarget,
   ),
   RlsPrincipal.relationship => _relationshipAccessByUserExpression(
     graph,
@@ -3531,7 +3602,8 @@ String _workflowStatePredicate(
 /// Users reaching [entity] through every access reference. For
 /// [asTargetAudience], the audience of the entity's access targets, the
 /// source of a link between two rows of one entity counts its own readers
-/// alone, so access through one link never passes on through the next.
+/// alone, so access through one link never passes on through the next. A
+/// reference to [resolvedTarget] takes its known answer.
 String _referencesByUserExpression(
   EntityGraphSpec graph,
   EntitySpec entity, {
@@ -3539,6 +3611,7 @@ String _referencesByUserExpression(
   required String userExpression,
   bool write = false,
   bool asTargetAudience = false,
+  _ResolvedTarget? resolvedTarget,
 }) {
   final byClass = {
     for (final candidate in graph.entities) candidate.className: candidate,
@@ -3550,6 +3623,13 @@ String _referencesByUserExpression(
             .map((field) {
               final target = byClass[field.reference!.targetClassName]!;
               final ownReadersOnly = field.name == linkSource?.name;
+              final resolved =
+                  resolvedTarget?.target.className == target.className
+                  ? resolvedTarget
+                  : null;
+              if (resolved != null && resolved.referencedByEveryRow) {
+                return resolved.readable;
+              }
               final targetAlias = ownReadersOnly
                   ? _sqlAlias('${rowAlias}_${field.columnName}_readers')
                   : 'access_${field.columnName}';
@@ -3567,10 +3647,16 @@ String _referencesByUserExpression(
                       userExpression: userExpression,
                       write: write,
                     );
-              return 'exists (select 1 from public.${target.tableName} '
+              final reached =
+                  'exists (select 1 from public.${target.tableName} '
                   '$targetAlias where '
                   '$targetAlias.${target.idField.columnName} = '
                   '$rowAlias.${field.columnName} and ($readable))';
+              return resolved == null
+                  ? reached
+                  : 'case when $rowAlias.${field.columnName} = '
+                        '${resolved.id} then ${resolved.readable} '
+                        'else $reached end';
             })
             .join(' or ');
         return group.length == 1 ? expression : '($expression)';
